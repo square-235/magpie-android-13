@@ -57,7 +57,7 @@ func accountsCmd(args []string) error {
 		if pp, err := pluginProvider(context.Background(), s); err == nil {
 			return provider.PluginID(pp.ID), nil
 		}
-		return "", fmt.Errorf("%q: only Claude Code, Codex, Copilot, Gemini CLI, Antigravity, Zed, Factory, Xiaomi MiMo and plugins' accounts can be added and switched\n%s", s, usage)
+		return "", fmt.Errorf("%q: only Claude Code, ChatGPT (codex), Copilot, Gemini CLI, Antigravity, Zed, Factory, Xiaomi MiMo and plugins' accounts can be added and switched\n%s", s, usage)
 	}
 	if len(args) > 1 && args[1] == "project" {
 		if len(args) != 5 {
@@ -384,8 +384,10 @@ func accountRows(ls []provider.Login, now time.Time) []accountRow {
 			}
 			// a Claude or Codex account's plan as its reading says, as the
 			// GUI names it: Codex's sign-in says the plan it was signed in
-			// on, not one upgraded since (CoderMaurice on X)
-			if r.Plan == "" || q.Plan != "" && q.Error == "" && (l.Agent == "claude" || l.Agent == "codex") {
+			// on, not one upgraded since (CoderMaurice on X); a ChatGPT API
+			// account's reading is its Codex twin's, the plan's now too
+			// (tmr11235 on X)
+			if r.Plan == "" || q.Plan != "" && q.Error == "" && (l.Agent == "claude" || l.Agent == "codex" || l.Agent == provider.ChatGPTAPIID) {
 				r.Plan = cmp.Or(q.Plan, r.Plan)
 			}
 			r.Error, r.Resets, r.AsOf, r.ReadAt, r.Balance = q.Error, q.Resets, q.AsOf, q.ReadAt, q.Balance

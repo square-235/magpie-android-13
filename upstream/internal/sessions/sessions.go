@@ -282,6 +282,9 @@ type StateMore struct {
 	Task     string     `json:"task,omitempty"`
 	TaskRead bool       `json:"task_read,omitempty"`
 	SubMeta  *ccSubMeta `json:"sub_meta,omitempty"`
+	// Claude Code: before a fork subagent's first prompt, where its
+	// assistant messages copy the parent's reply (fork-context-ref)
+	ForkHead bool `json:"fork_head,omitempty"`
 	// ResponseIDs are the ids of the replies its own requests got, as the
 	// gateway wrote them on its routes and the agent kept them with the
 	// reply (dsh's replay state): they name a request after the fact, where
@@ -356,7 +359,7 @@ func moreOf(m StateMore) *StateMore {
 func (m *StateMore) zero() bool {
 	return m == nil || m.DBRevision == "" && !m.CodexIdentityConflict && m.CodexNickname == "" &&
 		len(m.CodexSpawnNames) == 0 && len(m.CodexSpawnConflicts) == 0 && len(m.CodexAgentIDs) == 0 &&
-		len(m.CodexAgentConflicts) == 0 && m.Named == "" && m.Custom == "" && m.First == "" && m.Task == "" && !m.TaskRead && m.SubMeta == nil &&
+		len(m.CodexAgentConflicts) == 0 && m.Named == "" && m.Custom == "" && m.First == "" && m.Task == "" && !m.TaskRead && m.SubMeta == nil && !m.ForkHead &&
 		len(m.Convs) == 0 && len(m.ResponseIDs) == 0 && len(m.SeedConvs) == 0 && len(m.TurnConvs) == 0 &&
 		m.Root == "" && m.Leaf == "" && len(m.Compacts) == 0 && m.Since.IsZero() &&
 		m.Grok == nil && m.Droid == nil && m.Kimi == nil && m.Agy == nil && m.Dsh == nil && m.Cline == nil
@@ -1032,6 +1035,13 @@ var filesHook func()
 
 func allFiles() []file { return allFilesWith(&allKept[0], zcodeFiles) }
 
+var fullPasses atomic.Int64
+
+// FullPasses is how many times this process has listed every agent's
+// session files. The CLI's tests hold `magpie sessions show agent:id` to
+// none (FindOne).
+func FullPasses() int64 { return fullPasses.Load() }
+
 // allFilesForTitles is allFiles with ZCode's sessions listed from their own
 // rows alone: a name poll needs titles, not every message counted
 // (zcodeFiles joins them for a session's size and last activity).
@@ -1041,6 +1051,7 @@ func allFilesWith(kept *filesKept, zcode func() []file) []file {
 	if filesHook != nil {
 		filesHook()
 	}
+	fullPasses.Add(1)
 	lists := callFileLists(codexFiles())
 	lists = append(lists, openCodeFiles(), piFiles(), raftFiles(), cindyFiles(), agyFold(wslFiles("pi", "raft", "omp", "kimi", "antigravity", "agy")), zcode())
 	lists = append(lists, dshFiles(), clineFiles(), ccFiles("qoder", QoderDir("qoder")), ccFiles("qoder-cn", QoderDir("qoder-cn")),
@@ -1531,7 +1542,8 @@ const cacheVersion = 29
 // workbuddy 1, workbuddy-ai 1, codebuddy 1: a session's first prompt is
 // its <user_query> when WorkBuddy wrote it in one block with its context
 // (wbTyped).
-var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 3, "agy": 2, "pi": 1, "raft": 1, "cindy": 1, "workbuddy": 1, "workbuddy-ai": 1, "codebuddy": 1}
+// claude 1: a fork subagent's copy of its parent's reply (ForkHead).
+var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 3, "agy": 2, "pi": 1, "raft": 1, "cindy": 1, "workbuddy": 1, "workbuddy-ai": 1, "codebuddy": 1, "claude": 1}
 
 type cacheFile struct {
 	Version int    `json:"version"`
@@ -3041,6 +3053,22 @@ func priceOf(s settings.Settings, model string) (catalog.Price, bool) {
 	for _, id := range []string{bare, dated.ReplaceAllString(bare, ""), provider.PricedName(bare)} {
 		if pr, ok := catalog.PricedBy(makers(id), id); ok {
 			// an Antigravity role id at what Antigravity counts it at
+			return provider.AgyScoped(m, pr), true
+		}
+	}
+	// a Claude id models.dev doesn't price under its name, at Anthropic's
+	// own price as Usage counts it (MakerPrice): what Anthropic told the
+	// user's Claude Code it costs, or a Mythos at its Fable's. PricedName
+	// above gives such an id back as it is once Claude Code has priced it,
+	// and models.dev has no entry for it: Claude Code's claude-mythos-5-2
+	// sessions were unpriced here while Usage priced their calls
+	// (shangyuan0818 on X). Only a Claude id: another maker's bare id is
+	// priced by the catalog above alone, as before.
+	for _, id := range []string{bare, dated.ReplaceAllString(bare, "")} {
+		if !strings.HasPrefix(id, "claude-") {
+			continue
+		}
+		if pr, ok := provider.MakerPrice(id); ok {
 			return provider.AgyScoped(m, pr), true
 		}
 	}

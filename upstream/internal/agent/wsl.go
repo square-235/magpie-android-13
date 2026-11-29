@@ -73,6 +73,9 @@ type place struct {
 	// wsl is the distro of an agent there, for one magpie runs there
 	// itself (Claude Science's daemon); nil on this machine
 	wsl *distro
+	// gen: a place made for a headless generation (gen.go), whose files
+	// go to another computer
+	gen bool
 }
 
 func here(home string) place { return place{home: home} }
@@ -513,6 +516,25 @@ var wslKinds = []wslKind{
 				// the providers of its auth.json are the distro's files
 				return func(cur map[string]string) []Option {
 					return withVia(ownOptions("", cur["model"]), "pi", magpieID+"/")
+				}
+			}
+			if key == "subagent" {
+				// whether pi-subagents is there is the distro's files' to
+				// say: offered while one is set, as magpie last saw it
+				return func(cur map[string]string) []Option {
+					if cur["subagent"] == "" {
+						return nil
+					}
+					return withVia(ownOptions("", cur["subagent"]), "pi", magpieID+"/")
+				}
+			}
+			if key == "subagent_effort" {
+				// and the level they run at, the same way
+				return func(cur map[string]string) []Option {
+					if cur["subagent_effort"] == "" {
+						return nil
+					}
+					return static(piLevels...)
 				}
 			}
 			return nil
