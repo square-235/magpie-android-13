@@ -58,7 +58,7 @@ A memory is one short text (`MaxText` runes) with:
 | `kind` | profile, preference, rule, reference, fact, procedure, episode | how long it stays true and where it goes in the digest. A field of its own, not a tag. |
 | `tags` | free words (`CleanTags`) | the user's own grouping. |
 | `origin` | user, agent, imported, inferred | who wrote it. An agent's save never changes text the user wrote (`TestUsersMemoryNotChangedByAnAgentsSave`). |
-| `status` | active, candidate, archived, superseded | only active ones are searched by default and digested. Candidates wait under "To review". |
+| `status` | active, candidate, archived, superseded | only active ones are searched by default and digested. Candidates wait under "To review", whose list says agents don't use them until kept (`.lib-memreview`). |
 | `pinned` | bool | first in lists and digests. |
 
 Times (`created`, `updated`) are RFC3339 in the zone the memory was saved
@@ -174,6 +174,12 @@ vendor: it names neither magpie nor any vendor. Its header puts the project's ow
 them the agent follows the files and says which memory is out of date, and
 a project's rule or fact belongs in its files, memory keeping what holds
 across projects (flying_crp on X, `TestDigestDefersToTheProjectsFiles`).
+It says the digest is a summary, with more remembered than it holds, and
+has the agent search with `memory_search` when it starts a task and before
+asking again, the tool perhaps listed only through its tool search: Codex,
+Antigravity and agy list a server's tools only when searched for, and
+their agents never searched (af3g453f on X, `TestDigestSaysToSearchAtTheStart`).
+`memory_search` is also marked always loaded ([MCP router](mcp-router.md)).
 
 The digest changes only when published, so an agent's instructions — and
 the prompt cache built on them — change mid-session only then
@@ -214,6 +220,10 @@ the memory, its file and the tab (`TestDigestOmitWhy`,
 A reply after a change carries `problem` when publishing the digest
 failed. The tab is in [plugins/library/client.js](../../internal/gui/assets/plugins/library/client.js)
 (`renderMemory`), tested by `internal/gui/tests/library-memory.test.cjs`.
+The search input stays connected while typing or an asynchronous read or
+semantic-ranking reply redraws the tab, so an IME commits its text once
+(`library-memory-ime.test.cjs`; Chromium uses CDP composition commands,
+WebKit checks the composition event lifecycle).
 A memory's row, folded, shows its first line and an ellipsis when more
 follow (`firstLine`, suggestions too); open, it shows every line as written
 (`library-memory-lines.test.cjs`).
@@ -304,8 +314,16 @@ further (`State.Since`), unless a range is picked.
   `gateway.AutoVision()`. A reasoning level picked (`State.Effort`,
   `SetEffort`) is fitted to the model's levels and sent as thinking with
   room for it (`gateway.WithSideEffort`, as Vision and Searcher do);
-  Default sends none. Run and the nightly tidy both use it
-  (`TestEffortPicked`).
+  Max, which a budget can't tell from xhigh, is named in
+  `output_config.effort` beside it, so a Codex model that takes max gets
+  max and the call is listed at max (`levelBeside`,
+  `TestSideMaxReachesCodex`); a Claude before adaptive thinking gets the
+  budget alone.
+  Default turns thinking off when the model supports it, else uses its
+  lowest supported level with room above the usual 4096-token reply for
+  that thinking (#6731); unknown levels still leave it to the provider
+  (`gateway.SideEffort`). Run and the nightly tidy both use it
+  (`TestEffortPicked`, `TestDreamDefaultReasoningThroughGateway`).
 - Each proposal is saved as an inferred candidate (To review) with its
   conversation as the source and the quote it rests on; at most 5 per
   conversation. A proposal whose quote isn't in what the user wrote

@@ -2,12 +2,13 @@
 // one from yetone/magpie's own history, word for word.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parse, parseBody, credit, everyone, thanks, what, wall, renderWall, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay } from "./credits.mjs";
-import { authors, excluded, xAccounts, aliases, toLookUp, honoured, xOfLink } from "./credits-cli.mjs";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards } from "./credits.mjs";
+import { authors, excluded, same, xAccounts, aliases, toLookUp, honoured, xOfLink } from "./credits-cli.mjs";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 
 const names = (subject, opts) => credit([{ subject, author: "yetone", email: "yetoneful@gmail.com" }], opts)[0].map((p) => p.name);
 const via = (subject) => credit([{ subject, author: "yetone", email: "yetoneful@gmail.com" }])[0].map((p) => `${p.name}/${p.via.join("+")}`);
@@ -144,6 +145,43 @@ test("issue and PR numbers are kept for their authors, in either repository", ()
   assert.deepEqual(names("sessions: Terminal is opened through proc.Command, as every command magpie runs is (spotted by @hezhizhen in #103)"), ["hezhizhen"]);
 });
 
+test("an issue a body calls the same report credits its author, and nobody else the sentence names", () => {
+  // b10ae36e3 (v0.1.4910), word for word as wrapped
+  const b10 = {
+    subject: "davsync: an unchanged preview lists its parts as [] (#7855)",
+    body: "When nothing changed on either side, syncOnce returns before the plan's\nParts are filled, so Settings > Sync's Preview got {\"parts\": null} and\nsyncfiles.js's plan.parts.filter threw \"Cannot read properties of null\n(reading 'filter')\" instead of showing \"Nothing to sync\".\n\nLanded as qq01-hub wrote it (fix/davsync-preview-empty-parts,\n4eeb0ef30).\n\n#7078 (Caho1, 11-18) is the same report, on S3, and 6westboy9 met it on\nGitHub sync. yhdhaidong's patch there, which ggbdpq verified, took the\nsame server-side direction; this one guards the GUI as well.\n\nFixes #7855. Fixes #7078.\n\nCo-authored-by: hqq-hqq <220284859+hqq-hqq@users.noreply.github.com>\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n",
+    author: "Q", email: "3126197382@qq.com", v: "0.1.4910",
+  };
+  assert.deepEqual(bodyRefs(b10.body), [{ repo: "yetone/magpie", n: 7078 }]);
+  assert.deepEqual(commitRefs(b10), [{ repo: "yetone/magpie", n: 7855 }, { repo: "yetone/magpie", n: 7078 }]);
+  const issueAuthors = { "yetone/magpie#7855": "qq01-hub", "yetone/magpie#7078": "Caho1" };
+  assert.deepEqual(credit([b10], { issueAuthors })[0].map((p) => `${p.name}/${p.via.join("+")}/${p.github}`).sort(), ["Caho1/GitHub/Caho1", "Q/GitHub/", "qq01-hub/GitHub/qq01-hub"]);
+  assert.deepEqual(wall([b10], { issueAuthors }).find((p) => p.github === "Caho1").releases, [{ v: "0.1.4910", what: ["davsync: an unchanged preview lists its parts as []"] }]);
+  // the bracket's name is how the body wrote the author, not a credit of its
+  // own: a lookup that fails names nobody
+  assert.deepEqual(credit([b10], { issueAuthors: { "yetone/magpie#7855": "qq01-hub" } })[0].map((p) => p.name).sort(), ["Q", "qq01-hub"]);
+  // d0d8e02c2: "The same report is #N"; the fork branch's author is not its reporter
+  const d0d = "dolacmeo on X: hiding a sidebar page works when it is set, then the page\nshows again. The same report is #7335 (Beyfish), with eisen0419's fork\nbranch 9997313c.\n\nNot taken from 9997313c: the change to plugin page keys for duplicate\npackages (pluginpage.go), which #7335's reporter asked to keep separate.";
+  assert.deepEqual(bodyRefs(d0d), [{ repo: "yetone/magpie", n: 7335 }]);
+  assert.deepEqual(credit([{ subject: "gui: a plugin's page left out of the sidebar stays out after a reload (dolacmeo on X)", body: d0d, author: "yetone" }], { issueAuthors: { "yetone/magpie#7335": "Beyfish" } })[0].map((p) => `${p.name}/${p.via.join("+")}`), ["dolacmeo/X", "Beyfish/GitHub"]);
+  // 398f8469b, d47c0fea0: a bug or a failure is a report too
+  assert.deepEqual(bodyRefs("while Codex pointed straight at the same relay compacted fine, and a new\nconversation worked. #1523 (jswysnemc, anyrouter) is the same failure."), [{ repo: "yetone/magpie", n: 1523 }]);
+  assert.deepEqual(bodyRefs("#1513 (sunxwei, native Windows 0.1.1157, CODEX_HOME=F:\\codex-home) is the\nsame bug. Windows has no shell to borrow from"), [{ repo: "yetone/magpie", n: 1513 }]);
+  // a plugin commit's bare #N is the plugins repository's
+  assert.deepEqual(bodyRefs("#12 and yetone/magpie#34 are the same report.", "magpie-community/plugins"), [{ repo: "magpie-community/plugins", n: 12 }, { repo: "yetone/magpie", n: 34 }]);
+  // the same test, class, change or code is no report (0f81c0b35, 2f2a0afa5,
+  // e2114780a, d052fec0e, 3b8bcc365, 398f8469b); nor is a number mid-sentence
+  for (const t of [
+    "it ends the turn. #6100 is the same on a Chat provider: a thread started in Plan keeps Plan in",
+    "(TestPluginToldWhereTheAgentWorks red under load; #6423 is the same red)",
+    "the gateway reads it now; #2949 and #4360 are the same class.",
+    "the same rule. ggbdpq's port on #5542 (0d7e18d1e) is the same change.",
+    "the hint is shown. #2973 is the same 401 on the request path.",
+    "A pass-through option (#1523) wouldn't help: Codex compacts a custom",
+    "which is the same report as #7078.",
+  ]) assert.deepEqual(bodyRefs(t), [], t);
+});
+
 test("a platform after a \"by @\" handle is where, and none leaves it a GitHub login", () => {
   // 9661b8f30 (v0.1.272): the bracket is after " — ", where an older
   // subject's body went, and still says who reported it
@@ -264,6 +302,48 @@ test("the exclusion list leaves a person out everywhere", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// One Discord account credited under its display name and its username
+// (5666cb049, d29f02d65, 8921ef805, af1d9c456, word for word)
+const tree = [
+  { subject: "search MCP: web_search takes a count, 6 by default, 1 to 20 (treeman)", v: "0.1.3062" },
+  { subject: "agent: omp's image role lists magpie's image models (treeman_26897)", body: "treeman_26897 on Discord: omp's ROLES -> IMAGE offered none of magpie's", v: "0.1.2734" },
+  { subject: "provider: the Command Code plan prices DeepSeek V4.1 Flash, with its peak hours (treeman on Discord)", body: "treeman_26897 (#help): in the price editor the Command Code plan's\ndeepseek/deepseek-v4.1-flash showed empty boxes", v: "0.1.2228" },
+  { subject: "web: a sign-in page the browser blocked says so, and Open again opens it (treeMan on Discord)", v: "0.1.2044" },
+];
+
+test("contributors-same.txt joins the names one Discord account is credited under", () => {
+  // without it: two people
+  assert.deepEqual(wall(tree).map((p) => p.name).sort(), ["treeman", "treeman_26897"]);
+  const dir = mkdtempSync(join(tmpdir(), "credits-"));
+  const err = process.stderr.write;
+  let warned = "";
+  process.stderr.write = (m) => { warned += m; return true; };
+  try {
+    writeFileSync(join(dir, "s.txt"), "# comment\ntreeMan treeman_26897  # checked\nlonely\nOther treeMan\n\n");
+    const sm = same(join(dir, "s.txt"));
+    assert.deepEqual(sm, { treeman: "treeMan", treeman_26897: "treeMan", other: "Other" });
+    assert.match(warned, /"lonely" names one name/);
+    assert.match(warned, /treeMan is on two lines/);
+    assert.deepEqual(same(join(dir, "none.txt")), {});
+    // one entry, under the first name as written, with every release
+    const people = wall(tree, { same: sm });
+    assert.deepEqual(people.map((p) => [p.name, p.via]), [["treeMan", ["Discord"]]]);
+    assert.deepEqual(people[0].releases.map((r) => r.v), ["0.1.3062", "0.1.2734", "0.1.2228", "0.1.2044"]);
+    assert.deepEqual(everyone(credit(tree, { same: sm })).map((p) => p.key), ["treeman"]);
+    // a name asked to be left off stays off, either way round
+    assert.deepEqual(wall(tree, { same: sm, exclude: ["treeman_26897"] }).map((p) => [p.name, p.releases.length]), [["treeMan", 3]]);
+    assert.deepEqual(wall(tree, { same: sm, exclude: ["treeman"] }), []);
+    // a GitHub login is never joined by it
+    const gh = [{ subject: "x: y", author: "treeman-26897", email: "1+treeman-26897@users.noreply.github.com", v: "0.1.1" }];
+    assert.deepEqual(wall(gh, { same: { "treeman-26897": "treeMan" } }).map((p) => p.name), ["treeman-26897"]);
+  } finally {
+    process.stderr.write = err;
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // the checked-in list joins them
+  assert.deepEqual(wall(tree, { same: same() }).map((p) => p.name), ["treeMan"]);
+});
+
 test("the release notes' thanks line, in English and Chinese", () => {
   const people = everyone(credit([
     { subject: "library: an MCP router says which computer it is, so an agent can pick between two (packinggoodsllc_07668 on Discord)" },
@@ -292,6 +372,13 @@ test("the page shows what each person's reports led to, newest first", () => {
   assert.match(html, /a &amp; b/);
   assert.match(html, /releases\/tag\/v0\.1\.1/);
   assert.match(html, /新的在前/);
+  // each row has its card's title under the name, in the page's language
+  assert.match(html, /<b><a [^>]+>&lt;b&gt;x&lt;\/b&gt;<\/a><\/b><br><span class="cw-t">[^<]+<\/span><br><span class="cw-via">/);
+  const gw = { people: [{ name: "g", github: "g", releases: Array.from({ length: 12 }, (_, i) => ({ v: `0.1.${i}`, what: [`gateway: fix ${i}`] })) }] };
+  const t = (lang) => renderWall(gw, lang).match(/<span class="cw-t">([^<]+)<\/span>/)[1];
+  assert.match(t("en"), /^Chief Gateway /);
+  assert.match(t("zh"), /^首席网关/);
+  assert.match(t("ja"), /^首席ゲートウェイ/);
   assert.match(renderWall({}, "ja"), /一覧/);
   const many = renderWall({ people: [{ name: "n", releases: [1, 2, 3, 4, 5].map((i) => ({ v: `0.1.${i}`, what: ["w"] })) }] }, "en");
   assert.match(many, /<summary>2 more<\/summary>/);
@@ -324,6 +411,10 @@ test("an X name links to its account only when contributors-x.txt has it", () =>
   const html = renderWall({ people }, "en");
   assert.match(html, /<a href="https:\/\/x\.com\/qikamatata">qikamatata<\/a>/);
   assert.match(html, /src="https:\/\/pbs\.twimg\.com\/profile_images\/2048404033933905920\/AmUEXX_C_normal\.jpg"[^>]*referrerpolicy="no-referrer"/);
+  // never the replay's picture: each the replay fetched would lay the table out again
+  const rp = replay(people, []);
+  assert.ok(rp.p.some(([, url]) => url));
+  for (const [, url] of rp.p) if (url) assert.ok(!html.includes(`src="${url}"`), url);
   assert.doesNotMatch(html, /x\.com\/Chen/);
   // no picture: the name's first letter
   assert.match(html, /<span class="cw-av" aria-hidden="true">C<\/span><div><b>Chen<\/b>/);
@@ -499,7 +590,7 @@ test("an alias line joins an X account to a login only while that login's profil
     rmSync(dir, { recursive: true, force: true });
   }
   // the checked-in list: each line is an X handle and a GitHub login
-  assert.deepEqual(aliases(), [{ x: "ZhouYimingsjtu", login: "dreamfarer-space" }, { x: "elis_pina", login: "LoveEcho1145" }]);
+  assert.deepEqual(aliases(), [{ x: "ZhouYimingsjtu", login: "dreamfarer-space" }, { x: "elis_pina", login: "LoveEcho1145" }, { x: "zysicyj", login: "zysicyj" }]);
 });
 
 // public/wall.js, the page's finder: a classic script that also exports
@@ -574,4 +665,171 @@ test("the finder matches a name, login or X account, any case, a leading @ left 
   assert.ok(matches(bjz, "BJZ"));
   assert.ok(matches(rowKeys("教父", ""), "教"));
   assert.equal(norm("  @@Foo "), "foo");
+});
+
+// --- the community plugins (magpie-community/plugins) ---
+// Subjects from magpie-community/plugins' history, word for word.
+
+test("a plugin's bare #N is the plugins repository's, and yetone/magpie#N stays magpie's", () => {
+  const P = "magpie-community/plugins";
+  assert.deepEqual(parse("zcode 0.1.74: ask as the installed ZCode, 4.0.0 at the least; an empty 200 is the version refused (#1641)", P).refs, [{ repo: P, n: 1641 }]);
+  assert.deepEqual(parse("cursor 0.1.10: far from Cursor a conversation's tool steps add up to what Cursor counted, cache included (yetone/magpie#1053, #33)", P).refs, [{ repo: "yetone/magpie", n: 1053 }, { repo: P, n: 33 }]);
+  // magpie's own subjects are as before
+  assert.deepEqual(parse("gateway: x (#3110)").refs, [{ repo: "yetone/magpie", n: 3110 }]);
+  // credit() reads a commit's repo: the PR's author is the plugins repository's #1627's
+  const per = credit([{ repo: P, subject: "qoder 0.2.77: Qoder CN Teams (qoder.com.cn) as a provider, named for its organization (#1627)", author: "yetone", email: "yetoneful@gmail.com" }],
+    { issueAuthors: { [`${P}#1627`]: "handsomezhuzhu", "yetone/magpie#1627": "someone-else" } });
+  assert.deepEqual(per[0].map((p) => p.github), ["handsomezhuzhu"]);
+});
+
+test("a plugin's release shows as its folder and version, linked to npm, and sorts by time beside magpie's", () => {
+  const P = "magpie-community/plugins";
+  const people = wall([
+    { subject: "gateway: a HEIC photo goes to the vendor as JPEG, or PNG with alpha (Linmord on GitHub)", v: "0.1.5000" },
+    { repo: P, subject: "zcode 0.1.74: ask as the installed ZCode, 4.0.0 at the least; an empty 200 is the version refused (#1641)", author: "not2bad", email: "160416397+Linmord@users.noreply.github.com", v: "zcode@0.1.74" },
+    { repo: P, subject: "agents: add the Eta agent plugin (#845)", author: "ling", email: "1444707851@qq.com", v: "eta@0.1.0" },
+  ], { times: { "0.1.5000": 2000, "zcode@0.1.74": 3000, "eta@0.1.0": 1000 } });
+  // one card for the GitHub login, newest first by time, not by version
+  assert.deepEqual(people.map((p) => [p.name, p.releases.map((r) => r.v)]), [["Linmord", ["zcode@0.1.74", "0.1.5000"]], ["ling", ["eta@0.1.0"]]]);
+  // the subject's "zcode 0.1.74: " is what the mark already says; another prefix stays
+  assert.deepEqual(people[0].releases[0].what, ["ask as the installed ZCode, 4.0.0 at the least; an empty 200 is the version refused"]);
+  assert.deepEqual(people[1].releases[0].what, ["agents: add the Eta agent plugin"]);
+  const html = renderWall({ plugins: { zcode: "@magpie-community/opencode-zcode-auth" }, people }, "en");
+  assert.match(html, /<a href="https:\/\/www\.npmjs\.com\/package\/@magpie-community\/opencode-zcode-auth\/v\/0\.1\.74"><code>zcode 0\.1\.74<\/code><\/a> ask as/);
+  // a folder npm doesn't have links to the folder in the repository
+  assert.match(html, /<a href="https:\/\/github\.com\/magpie-community\/plugins\/tree\/main\/packages\/eta"><code>eta 0\.1\.0<\/code><\/a>/);
+  // magpie's releases look as before
+  assert.match(html, /<a href="https:\/\/github\.com\/yetone\/magpie-releases\/releases\/tag\/v0\.1\.5000"><code>v0\.1\.5000<\/code><\/a>/);
+  assert.doesNotMatch(html, /releases\/tag\/vzcode/);
+});
+
+test("the replay places a plugin's release at the first magpie release at or after it", () => {
+  const people = [
+    { name: "a", releases: [{ v: "zcode@0.1.74" }, { v: "zcode@0.1.73" }, { v: "0.1.1" }] },
+    { name: "b", releases: [{ v: "eta@0.1.0" }, { v: "nowhen@1.0.0" }] },
+  ];
+  const tags = [{ v: "0.1.1", t: 1000 }, { v: "0.1.2", t: 2000 }];
+  const r = replay(people, tags, { "zcode@0.1.74": 1500, "zcode@0.1.73": 1400, "eta@0.1.0": 9000 });
+  // a: 0.1.1 itself, both zcode versions once at 0.1.2; b: after the last
+  // release, at the last; a release with no time is left out
+  assert.deepEqual(r.e, [[0, 0], [1, 0, 1]]);
+  assert.deepEqual(r.v, ["0.1.1", "0.1.2"]);
+});
+
+test("each card is numbered by the person's first credited release, and lists every line credited", () => {
+  const people = [
+    { name: "Late", github: "Late", releases: [{ v: "0.1.3", what: ["c"] }] },
+    { name: "never", releases: [{ v: "0.1.9", what: ["no time"] }] },
+    { name: "early", x: "early_x", releases: [{ v: "0.1.2", what: ["b"] }, { v: "zcode@0.1.74", what: ["a", "a2"] }] },
+    { name: "Bee", releases: [{ v: "0.1.3", what: ["d"] }] },
+  ];
+  const times = { "0.1.2": 2000, "0.1.3": 3000, "zcode@0.1.74": 1500 };
+  const got = cards(people, times, {});
+  const by = Object.fromEntries(got.map((c) => [c.name, c]));
+  // early's first is the plugin release at 1500; Bee and Late tie on 0.1.3
+  // and go by name, any case; a release with no time sorts last
+  assert.deepEqual(got.map((c) => [c.name, c.no]), [["Late", 3], ["never", 4], ["early", 1], ["Bee", 2]]);
+  assert.ok(got.every((c) => c.of === 4));
+  assert.deepEqual(by.early.since, { v: "zcode 0.1.74", t: 1500 });
+  assert.deepEqual(by.never.since, { v: "v0.1.9" });
+  assert.equal(by.early.n, 2);
+  assert.deepEqual(by.early.lines.map((l) => [l.v, l.t]), [["v0.1.2", "b"], ["zcode 0.1.74", "a"], ["zcode 0.1.74", "a2"]]);
+  // the id is the row's id on the wall, so a card and its row match
+  assert.deepEqual(got.map((c) => c.id), anchors(people));
+  assert.equal(by.Late.github, "Late");
+  assert.match(by.Late.pic, /^https:\/\/avatars\.githubusercontent\.com\//);
+  assert.equal(by.early.x, "early_x");
+  assert.equal(by.Bee.pic, undefined);
+  // lines that name no part of magpie: a builder
+  assert.equal(by.early.role, "builder");
+});
+
+test("role: the part of magpie most of a person's lines are about", () => {
+  const L = (...t) => t.map((t) => ({ t }));
+  assert.deepEqual(role(L("gateway: a", "gateway: b", "gui: c")), { role: "gateway" });
+  assert.deepEqual(role(L("GUI: a", "providers: b", "gui tests: c")), { role: "interface" });
+  // for agents and providers, the product most of them were for
+  assert.deepEqual(role(L("codex: a", "agent: b", "codex: c")), { role: "agents", focus: "Codex" });
+  assert.deepEqual(role(L("codex: a", "agent: b", "claude: c")), { role: "agents" });
+  assert.deepEqual(role(L("kimi: a", "provider: b")), { role: "providers", focus: "Kimi" });
+  // a line with no prefix is read for its words
+  assert.deepEqual(role(L("a streamed response keeps its headers")), { role: "gateway" });
+  assert.deepEqual(role(L("fix: a masked phone number stays masked")), { role: "privacy" });
+  assert.deepEqual(role(L("something else entirely"), []), { role: "builder" });
+  assert.deepEqual(role([]), { role: "builder" });
+  // spread over four parts or more, none near half: a polymath, at five lines or more
+  assert.deepEqual(role(L("gateway: a", "gui: b", "usage: c", "routing: d", "library: e")), { role: "polymath" });
+  assert.deepEqual(role(L("gateway: a", "gui: b", "usage: c", "routing: d")), { role: "routing" });
+});
+
+// a git repository shaped like magpie-community/plugins, each commit at a
+// time of its own
+function pluginsRepo() {
+  const dir = mkdtempSync(join(tmpdir(), "credits-plugins-"));
+  const run = (args, env = {}) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", ...env } }).trim();
+  run(["init", "-q", "-b", "main"]);
+  const commit = (t, who, subject, files) => {
+    for (const [f, text] of Object.entries(files)) { mkdirSync(join(dir, dirname(f)), { recursive: true }); writeFileSync(join(dir, f), text); }
+    run(["add", "-A"]);
+    const [name, email] = who.split("|");
+    const date = `@${t} +0000`;
+    run(["commit", "-q", "-m", subject], { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
+    return run(["rev-parse", "HEAD"]);
+  };
+  const pj = (name, version) => JSON.stringify({ name, version });
+  const sha = {};
+  sha.c1 = commit(1000, "Ann|123+ann@users.noreply.github.com", "zcode 0.1.1: reads the sign-in (#5)", { "packages/zcode/package.json": pj("@magpie-community/opencode-zcode-auth", "0.1.1"), "packages/zcode/index.js": "1" });
+  sha.c2 = commit(2000, "yetone|yetoneful@gmail.com", "catpaw 0.2.1: each pasted token gets its own identity (#7, bob on Discord)", { "packages/catpaw/package.json": pj("@magpie-community/opencode-catpaw-auth", "0.2.1") });
+  sha.c3 = commit(3000, "Carl|carl@example.com", "registry: add a listing", { "registry.json": "[]" });
+  sha.c3b = commit(3500, "Fay|fay@example.com", "docs: both READMEs", { "packages/zcode/README.md": "z", "packages/catpaw/README.md": "c" });
+  sha.c4 = commit(4000, "Dee|456+dee@users.noreply.github.com", "zcode 0.1.2: a shared fix", { "packages/zcode/index.js": "2", "packages/catpaw/index.js": "2", "packages/zcode/package.json": pj("@magpie-community/opencode-zcode-auth", "0.1.2"), "packages/catpaw/package.json": pj("@magpie-community/opencode-catpaw-auth", "0.2.2") });
+  sha.c5 = commit(5000, "Eve|eve@example.com", "zcode 0.1.3: not published yet", { "packages/zcode/index.js": "3" });
+  // the dist branch: a commit for each publish run, naming the main commit it packed
+  run(["checkout", "-q", "--orphan", "dist"]);
+  run(["rm", "-rq", "--cached", "."]);
+  for (const [t, c] of [[2150, sha.c2], [4150, sha.c4]]) {
+    const date = `@${t} +0000`;
+    run(["commit", "-q", "--allow-empty", "-m", `dist: ${c.slice(0, 7)}`], { GIT_AUTHOR_NAME: "github-actions[bot]", GIT_AUTHOR_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com", GIT_COMMITTER_NAME: "github-actions[bot]", GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com", GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
+  }
+  run(["checkout", "-q", "-f", "main"]);
+  return { dir, sha };
+}
+
+test("a plugin's commit is credited in the first published version made from it or after", async () => {
+  const cli = await import("./credits-cli.mjs");
+  const { dir, sha } = pluginsRepo();
+  const clone = join(mkdtempSync(join(tmpdir(), "credits-clone-")), "plugins.git");
+  try {
+    // cloned the way the deploy does, from a path here instead of GitHub
+    assert.equal(cli.pluginsClone(clone, dir), true);
+    // zcode is on npm: 0.1.1 from c1 (gitHead), 0.1.2 with no gitHead, placed
+    // by its time; catpaw never was, so its dist versions count
+    const versions = async (name) => {
+      if (name === "@magpie-community/opencode-zcode-auth") return [{ v: "0.1.1", t: 1100, head: sha.c1 }, { v: "0.1.2", t: 4500, head: "" }];
+      return [];
+    };
+    const dist = async () => ({ packages: { "@magpie-community/opencode-catpaw-auth": { versions: { "0.2.1": { time: new Date(2100e3).toISOString() }, "0.2.2": { time: new Date(4100e3).toISOString() } } } } });
+    const got = await cli.pluginCommits(clone, { versions, dist });
+    assert.deepEqual(got.commits.map((c) => [c.subject.split(":")[0], c.v, c.repo]), [
+      ["zcode 0.1.1", "zcode@0.1.1", "magpie-community/plugins"],
+      ["catpaw 0.2.1", "catpaw@0.2.1", "magpie-community/plugins"],
+      // two packages, neither named: the first published of them
+      ["docs", "catpaw@0.2.2", "magpie-community/plugins"],
+      // two packages, one named first: that one's, though catpaw's came out first
+      ["zcode 0.1.2", "zcode@0.1.2", "magpie-community/plugins"],
+    ]);
+    // the registry's commit and the one after the last version are left out
+    assert.deepEqual(got.plugins, { zcode: "@magpie-community/opencode-zcode-auth" });
+    assert.deepEqual(got.times, { "zcode@0.1.1": 1100, "zcode@0.1.2": 4500, "catpaw@0.2.1": 2100, "catpaw@0.2.2": 4100 });
+    const people = wall(got.commits, { issueAuthors: { "magpie-community/plugins#5": "ann", "magpie-community/plugins#7": "kim", "yetone/magpie#7": "nobody" }, times: got.times });
+    assert.deepEqual(people.map((p) => p.github || p.name).sort(), ["Fay", "ann", "bob", "dee", "kim"]);
+    // npm can't be read for zcode: catpaw is still read
+    const half = await cli.pluginCommits(clone, { versions: async (name) => { if (name.includes("zcode")) throw new Error("HTTP 503"); return []; }, dist });
+    assert.deepEqual(half.commits.map((c) => c.v), ["catpaw@0.2.1", "catpaw@0.2.2", "catpaw@0.2.2"]);
+    // a repository that can't be cloned is no clone: magpie's own list still goes out
+    assert.equal(cli.pluginsClone(join(clone, "..", "none.git"), join(dir, "missing")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dirname(clone), { recursive: true, force: true });
+  }
 });

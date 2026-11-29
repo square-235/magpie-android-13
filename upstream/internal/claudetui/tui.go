@@ -18,6 +18,7 @@ package claudetui
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/appdir"
@@ -219,6 +221,9 @@ func Run(args []string) error {
 		})
 		defer t.Stop()
 	}
+	// read from now on, for a look at the screen (ScreenRequest) to be
+	// answered while Claude Code starts; what else comes waits for it
+	in := s.reading(os.Stdin)
 	s.doing.Store("showed no prompt")
 	if err := s.ready(); err != nil {
 		signal.Reset()
@@ -228,7 +233,7 @@ func Run(args []string) error {
 	}
 	s.emit(map[string]any{"type": "system", "subtype": "init", "session_id": s.sid})
 	go s.tail(from)
-	if err := s.input(os.Stdin); err != nil {
+	if err := s.take(in); err != nil {
 		// a message Claude Code didn't take, or its end mid-turn: said
 		// on the line magpie logs, as fail's are, with the screen whole
 		s.say(os.Stderr, err.Error())
@@ -357,6 +362,20 @@ var (
 	bypassAsk = "Bypass Permissions mode"
 	chromeAsk = "keep browser tools off"
 	themeAsk  = "Choose the text style"
+	// Claude Code's resume dialogs: the cold-resume quota confirmation
+	// ("Resume this conversation?", tengu_amber_tally) and the
+	// older-session summary offer ("We recommend resuming from a
+	// summary.", tengu_gleaming_fair). Both are matched by their option
+	// rows at the foot of the screen so a resumed history quoting them is
+	// never mistaken for a live dialog.
+	resumeRow      = lazyre.New(`(?:1\.|❯)\s*Resume\b`)
+	newConvRow     = lazyre.New(`Start a new conversation`)
+	resumeAsk      = "Resume this conversation?"
+	summaryRow     = lazyre.New(`Resume from summary`)
+	fullSessionRow = lazyre.New(`Resume full session as-is`)
+	olderResumeAsk = "We recommend resuming from a summary."
+	// the summary offer's wording from Claude Code 2.1.332 on
+	summaryResumeAsk = "Resuming from a summary uses less."
 	// the most a dialog draws under its option rows: its footer
 	// ("Enter to confirm · Esc to cancel"). A resumed conversation that
 	// talks of the dialog has its prompt box and status line there.
@@ -373,6 +392,16 @@ var dialog = tuidrive.Dialog{Foot: dialogFoot, Body: dialogBody}
 // and the yes row, its words ask in reach (tuidrive.Dialog.Options).
 func optionDialog(words, ask string, yes *lazyre.RE) bool {
 	return dialog.Options(words, ask, noRow, yes)
+}
+
+// resumeDialog is whether words end on one of Claude Code's resume
+// confirmation dialogs (cold-resume quota warning or older-session
+// summary offer), both of which resume the full conversation as-is on
+// Esc without starting a new conversation or compacting.
+func resumeDialog(words string) bool {
+	return dialog.Options(words, resumeAsk, resumeRow, newConvRow) ||
+		dialog.Options(words, olderResumeAsk, summaryRow, fullSessionRow) ||
+		dialog.Options(words, summaryResumeAsk, summaryRow, fullSessionRow)
 }
 
 // headingDialog is whether words end on a screen drawn under heading ask
@@ -445,6 +474,7 @@ func (s *shim) ready() error {
 	asking := "asked whether to trust " + folder + unanswered
 	bypassAsking := "asked to accept running in Bypass Permissions mode" + unanswered
 	chromeAsking := "asked whether to use Claude in Chrome" + unanswered
+	resumeAsking := "asked whether to resume the conversation" + unanswered
 	onboard := func(screen, key string) error {
 		if shownAt[screen].IsZero() {
 			shownAt[screen] = time.Now()
@@ -475,14 +505,25 @@ func (s *shim) ready() error {
 			doing = bypassAsking
 		} else if headingDialog(nowWords, chromeAsk) {
 			doing = chromeAsking
+		} else if resumeDialog(nowWords) {
+			doing = resumeAsking
 		}
 		s.doing.Store(doing)
+		if !resumeDialog(words) {
+			delete(shownAt, "resume")
+		}
+		// the input, drawn between the screen's last two rules (prompt):
+		// what was drawn before it is the conversation a resumed run
+		// shows, and a reply in it that quotes one of these screens is
+		// not the screen
+		atPrompt := strings.HasPrefix(s.prompt(), "❯")
 		// a question only its user answers ends the run once it has
 		// stayed drawn endSettle: a long history reaches the helper in
 		// pieces, and the dialogs' words in one at the foot of what was
 		// drawn so far ended every resumed run at once (#7341)
 		var ends error
 		switch {
+		case atPrompt:
 		case optionDialog(words, trustAsk, trustRow) && os.Getenv(TrustEnv) != "1":
 			ends = errUntrusted
 		case optionDialog(words, bypassAsk, bypassRow) && os.Getenv(BypassEnv) != "1":
@@ -496,6 +537,7 @@ func (s *shim) ready() error {
 			endsAt = time.Now()
 		}
 		switch {
+		case atPrompt:
 		case ends != nil:
 			if time.Since(endsAt) >= endSettle {
 				return ends
@@ -549,19 +591,30 @@ func (s *shim) ready() error {
 			if err := onboard("theme", "\r"); err != nil {
 				return err
 			}
+		case resumeDialog(words):
+			// Resume confirmation on an inactive/long session: Esc
+			// dismisses both the cold-resume quota warning ("Esc to
+			// resume") and the older-session summary offer without
+			// starting a new conversation or compacting.
+			if err := onboard("resume", "\x1b"); err != nil {
+				return fmt.Errorf("Claude Code's interactive mode asks whether to resume the conversation and takes no answer: %s", s.LastScreen())
+			}
 		case strings.Contains(p, "❯ "):
+			atPrompt = true
+		}
+		if atPrompt {
 			if !s.toolsListed() {
 				// drawn before Claude Code has its MCP servers' tools: it
 				// connects them as the prompt shows, and a message sent
 				// now is answered without the agent's tools, which
 				// magpie's tool server carries (MinhuWang on X)
 				prompted = true
-				break
+			} else {
+				// drawn: a moment for its input to be listened to, and for
+				// the tools just listed to be taken up
+				time.Sleep(300 * time.Millisecond)
+				return nil
 			}
-			// drawn: a moment for its input to be listened to, and for
-			// the tools just listed to be taken up
-			time.Sleep(300 * time.Millisecond)
-			return nil
 		}
 		select {
 		case <-s.Changed():
@@ -625,11 +678,65 @@ func (s *shim) emit(v any) {
 }
 
 // input reads the bridge's stream-json: user messages, sent to Claude Code,
-// and control requests, of which interactive mode takes none but initialize.
-func (s *shim) input(r io.Reader) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 64<<20)
-	for sc.Scan() {
+// and control requests, of which interactive mode takes none but initialize
+// and ScreenRequest.
+func (s *shim) input(r io.Reader) error { return s.take(s.reading(r)) }
+
+// inLines are the bridge's, as reading reads them; err is why they ended,
+// set once ch is closed.
+type inLines struct {
+	ch  chan []byte
+	err error
+}
+
+// reading reads r's lines, from now on: a look at the screen is answered
+// as it comes, even while a message is pasted or Claude Code starts
+// (looked), and every other line is handed on in order, to take.
+func (s *shim) reading(r io.Reader) *inLines {
+	l := &inLines{ch: make(chan []byte, 64)}
+	go func() {
+		defer close(l.ch)
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64<<10), 64<<20)
+		for sc.Scan() {
+			if s.looked(sc.Bytes()) {
+				continue
+			}
+			l.ch <- bytes.Clone(sc.Bytes())
+		}
+		l.err = sc.Err()
+	}()
+	return l
+}
+
+// looked answers b when it asks for the screen (ScreenRequest), with its
+// rows as drawn: past what is held (tell), as it answers no message.
+func (s *shim) looked(b []byte) bool {
+	if !bytes.Contains(b, []byte(ScreenRequest)) {
+		return false
+	}
+	var m struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Request   struct {
+			Subtype string `json:"subtype"`
+		} `json:"request"`
+	}
+	if json.Unmarshal(b, &m) != nil || m.Type != "control_request" || m.Request.Subtype != ScreenRequest {
+		return false
+	}
+	rows := s.Screen()
+	if rows == nil {
+		rows = []string{}
+	}
+	s.tell(map[string]any{"type": "control_response", "response": map[string]any{
+		"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"rows": rows}}})
+	return true
+}
+
+// take does what the bridge's lines ask, in order.
+func (s *shim) take(in *inLines) error {
+	for b := range in.ch {
 		var m struct {
 			Type      string `json:"type"`
 			UUID      string `json:"uuid"`
@@ -642,7 +749,7 @@ func (s *shim) input(r io.Reader) error {
 			} `json:"message"`
 			Command string `json:"command"`
 		}
-		if json.Unmarshal(sc.Bytes(), &m) != nil {
+		if json.Unmarshal(b, &m) != nil {
 			continue
 		}
 		switch m.Type {
@@ -684,7 +791,7 @@ func (s *shim) input(r io.Reader) error {
 			}
 		}
 	}
-	return sc.Err()
+	return in.err
 }
 
 // how long a command's panel may take to be drawn, and how long it stays
@@ -1116,20 +1223,50 @@ func pasteable(text string, busy bool) string {
 }
 
 // pasteClean is text without an escape that would end a paste early, nor
-// other control characters, its lines ended by \n.
+// other control characters (C0, DEL and C1) or bidi marks, its lines
+// ended by \n (U+2028 and U+2029 too, which Claude Code would remove).
 func pasteClean(text string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == '\r':
+		case r == '\r', r == 0x2028, r == 0x2029:
 			return '\n'
 		case r == '\n', r == '\t':
 			return r
-		case r < 0x20, r == 0x7f:
+		case r < 0x20, 0x7f <= r && r <= 0x9f, bidiMark(r):
 			return -1
 		}
 		return r
 	}, text)
+}
+
+// bidiMark is a bidi mark or control: U+061C, U+200E, U+200F, U+202A to
+// U+202E, U+2066 to U+2069. Claude Code 2.1.332 removes these on Enter and
+// holds the message for review instead of sending it.
+func bidiMark(r rune) bool {
+	return r == 0x061c || r == 0x200e || r == 0x200f ||
+		0x202a <= r && r <= 0x202e || 0x2066 <= r && r <= 0x2069
+}
+
+// exitWords are what Claude Code's prompt takes as asking to leave.
+var exitWords = []string{"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
+
+// heldBare is whether Claude Code 2.1.332 would hold text for review
+// after taking any invisible character out of it on Enter, bidi mark or
+// not: text that, trimmed, opens with / or ! or is one of exitWords.
+// Such a message is pasted without its format characters (noFormat).
+func heldBare(text string) bool {
+	t := strings.TrimSpace(strings.Map(noFormat, pasteClean(text)))
+	return t != "" && (t[0] == '/' || t[0] == '!') || slices.Contains(exitWords, t)
+}
+
+// noFormat drops a format character (Unicode Cf: zero-width ones, the
+// word joiner, U+FEFF, tag characters).
+func noFormat(r rune) rune {
+	if unicode.Is(unicode.Cf, r) {
+		return -1
+	}
+	return r
 }
 
 // send pastes a message's pieces into Claude Code's prompt, each once the
@@ -1153,6 +1290,7 @@ func (s *shim) send(pieces []piece) error {
 	var pasted strings.Builder // the words pasted, to check them whole
 	images := 0
 	marker := 0
+	bare := false
 	for i, p := range pieces {
 		var err error
 		if p.image != "" {
@@ -1161,6 +1299,12 @@ func (s *shim) send(pieces []piece) error {
 				return err
 			}
 			continue
+		}
+		if i == 0 {
+			bare = heldBare(p.text)
+		}
+		if bare {
+			p.text = strings.Map(noFormat, p.text)
 		}
 		if i == 0 {
 			p.text = pasteable(p.text, busy)

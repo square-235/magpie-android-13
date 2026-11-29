@@ -124,10 +124,8 @@ func (l *Library) hubServerFor(t *Target) *Server {
 	if t.MCP != nil && t.MCP.Format == fmtPiNative {
 		s.about = gateway.HubLine(hubAbouts(ss))
 		for _, a := range ss {
-			if serverKey(a) == artifactsKey {
-				for _, n := range artifactsDirect {
-					s.direct = append(s.direct, gateway.HubToolName(a.Name, n))
-				}
+			for _, n := range ownDirect(a) {
+				s.direct = append(s.direct, gateway.HubToolName(a.Name, n))
 			}
 		}
 	}
@@ -233,18 +231,14 @@ func (l *Library) sharerWrote(t *Target, name string) bool {
 type theHub struct{}
 
 func (theHub) On() bool {
-	mu.Lock()
-	l, err := load()
-	mu.Unlock()
+	l, err := readSaved()
 	return err == nil && l.MCPHub
 }
 
 // hubServers are the servers the hub gives agent, by name: for "" (the
 // address any other app is given), every server in the library.
 func hubServers(agentID string) []*Server {
-	mu.Lock()
 	l, err := load()
-	mu.Unlock()
 	if err != nil || !l.MCPHub {
 		return nil
 	}
@@ -299,9 +293,7 @@ func (l *Library) givenTo(agentID string) (hub, direct []*Server) {
 // hubGiven are the servers the hub gives agentID (hubServers) and those
 // the agent is given directly beside it (givenTo).
 func hubGiven(agentID string) (hub, direct []*Server) {
-	mu.Lock()
 	l, err := load()
-	mu.Unlock()
 	if err != nil || !l.MCPHub {
 		return nil, nil
 	}
@@ -909,6 +901,9 @@ func dialHub(ctx context.Context, s *Server, changed func()) (hubConn, error) {
 		return nil, err
 	}
 	m, err := c.ask(ctx, "initialize", initParams())
+	if v := versionAsked(m, mcpProtocol); err == nil && v != "" {
+		m, err = c.ask(ctx, "initialize", initParamsAt(v))
+	}
 	if err == nil && m.Error != nil {
 		err = healthErr(*initError(m))
 	}
