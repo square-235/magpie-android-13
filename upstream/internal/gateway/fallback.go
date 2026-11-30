@@ -1401,17 +1401,20 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 	return append(append(append(ready, busy...), resting...), last...), pl
 }
 
-// busyOf is the load c's plugin last reported for its model, and whether
-// that is over the percent over (settings.BusyLoad; 0 is off). A model
-// with no load reported, or none within plugin.LoadFresh, isn't busy:
-// unknown is never taken for idle nor for busy. The plugin reports it by
-// its own id of the model, so a model the user lists by another is looked
-// up by that (axelburks on Discord).
+// busyOf is the load c's plugin last reported for its model on c's own
+// account, else for the provider as a whole, and whether that is over the
+// percent over (settings.BusyLoad; 0 is off). A model with no load
+// reported, or none within plugin.LoadFresh, isn't busy: unknown is never
+// taken for idle nor for busy. The plugin reports it by its own id of the
+// model, so a model the user lists by another is looked up by that
+// (axelburks on Discord); and by the account, so one account busy on a
+// model leaves another of the same provider ready on it (Axel Burks on
+// Discord: each account's plan, permissions and pool are its own).
 func busyOf(c candidate, over int, now time.Time) (float64, bool) {
 	if over <= 0 {
 		return 0, false
 	}
-	load, _, ok := plugin.ModelLoad(c.p.PluginProvider(), c.p.OwnModelID(c.model), now)
+	load, _, ok := plugin.AccountLoad(c.p.PluginProvider(), c.p.PluginAccountKey(), c.p.OwnModelID(c.model), now)
 	return load, ok && load > float64(over)
 }
 
@@ -2080,7 +2083,7 @@ func regionNote(model string, status int, body []byte) string {
 // explained is p's words for a failed reply b, as the agent is told them
 // (Provider.Explain), with regionNote for a refusal of where it came from.
 func explained(p provider.Provider, model string, res *http.Response, b []byte) string {
-	msg := p.Explain(p.Name+": "+provider.APIError(b, res.Status), res.StatusCode, b)
+	msg := p.Explain(providerError(p, res.Status, b), res.StatusCode, b)
 	if note := regionNote(model, res.StatusCode, b); note != "" {
 		msg += " — " + note
 	}
@@ -2530,6 +2533,36 @@ func windowIn(served func() []provider.Entry, p provider.Provider, model string)
 	return settings.Shared().CappedOwn(p.ContextOf(model))
 }
 
+// roomIn is the most tokens a provider's model takes before it refuses a
+// request as too long, which roomy and holds weigh a request by:
+// windowIn's, and for a ChatGPT account the max_context_window its list
+// gives above that (Entry.MaxContext), unless the user set a window for
+// the model themselves. Codex holds a conversation to context_window
+// (gpt-6.2-sol's 500K) unless its model_context_window is raised, up to
+// max_context_window (872K; codex-rs models-manager's
+// with_config_overrides), and the backend takes a request that long
+// (kdajenks on X: a Pro and a Plus account were passed over for a
+// request past 500K, "longer than its 500K window", which either takes).
+// Every other provider's is windowIn's: a Copilot model's MaxContext is
+// a long tier priced above its window.
+func roomIn(served func() []provider.Entry, p provider.Provider, model string) int {
+	w := windowIn(served, p, model)
+	if p.Account == nil || p.Account.Agent != "codex" || p.Contexts[model] > 0 {
+		return w
+	}
+	cat := served()
+	for i := range cat {
+		e := &cat[i]
+		if e.Group == "" && e.Provider.ID == p.ID && (e.Model == model || e.ID == model) {
+			if e.WindowSet {
+				return w
+			}
+			return max(w, e.MaxContext)
+		}
+	}
+	return w
+}
+
 const (
 	// lastRetries is how many times the last one left is tried again after
 	// a failure that passes — a busy vendor, a dropped connection.
@@ -2666,9 +2699,9 @@ func withRoom(left []candidate, c candidate, tokens int) []candidate {
 }
 
 // holds is whether c's model may hold a request of about tokens: its
-// window isn't known, or is larger.
+// window isn't known, or the most it takes (roomIn) is larger.
 func holds(c candidate, tokens int) bool {
-	w := windowOf(c.p, c.model)
+	w := roomIn(sync.OnceValue(provider.Served), c.p, c.model)
 	return w <= 0 || tokens < w
 }
 
@@ -2708,7 +2741,7 @@ func roomy(cs []candidate, pl planned, from provider.Protocol, body []byte) (out
 		if _, ok := windows[key(c)]; ok {
 			continue
 		}
-		w := windowIn(served, c.p, c.model)
+		w := roomIn(served, c.p, c.model)
 		windows[key(c)] = w
 		if w > 0 && (least == 0 || w < least) {
 			least = w

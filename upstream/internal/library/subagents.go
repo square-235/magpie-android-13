@@ -74,11 +74,27 @@ type Subagent struct {
 	Effort string   `json:"effort,omitempty"`
 	Skills []string `json:"skills,omitempty"`
 	MCP    []string `json:"mcp,omitempty"`
-	Agents []string `json:"agents"`
+	// Tools and Disallowed are a plugin subagent's tools: and
+	// disallowedTools: lines (#6137), the tools it may use and those it
+	// may not, given to Claude Code alone (subagent_tools.go)
+	Tools      []SubagentTool `json:"tools,omitempty"`
+	Disallowed []SubagentTool `json:"disallowedTools,omitempty"`
+	Agents     []string       `json:"agents"`
+	// tools and deny are Tools and Disallowed as the agent written to
+	// names them (renderSubagent)
+	tools, deny []string
+	// rawTools and rawDeny are the lines as the plugin wrote them, until
+	// its servers are read (pluginSubagentTools)
+	rawTools, rawDeny []string
 	// From is the file it was imported from, its Path the file's in the
 	// repository, and FromHash what it said then (subagent_import.go)
 	From     *Source `json:"from,omitempty"`
 	FromHash string  `json:"fromHash,omitempty"`
+	// Front is the rest of that file's front matter, each key as written
+	// there, and Shape whose file it is, "claude" or "opencode": written
+	// into that agent's files alone (subagent_front.go)
+	Front []SubagentFront `json:"front,omitempty"`
+	Shape string          `json:"shape,omitempty"`
 	// File is a file of the user's own it is kept in on this computer,
 	// "" for the library's; FileHash what the file said when magpie last
 	// wrote or took it in (subagent_file.go)
@@ -125,19 +141,41 @@ type subagentSpec struct {
 	// model; one without runs it on the model the agent picks. effort:
 	// it names the effort the subagent runs at
 	skills, mcp, model, effort bool
-	render                     func(s *Subagent, skills, mcp []string) []byte
+	// tools: it names the tools the subagent may and may not use
+	tools  bool
+	render func(s *Subagent, skills, mcp []string) []byte
 }
 
 func (sp *subagentSpec) path(name string) string { return filepath.Join(sp.dir, name+sp.ext) }
 
-// wslNoSubagents is why an agent in WSL is given no subagents, its distro
-// running or not.
-const wslNoSubagents = "magpie gives no subagents to an agent in WSL yet"
-
+// subagentSpecOf is where t's agent keeps its subagents and how it reads
+// one; nil, and why, for one magpie can't give any. An agent in a WSL
+// distro keeps them at its defaults under the distro's home, as
+// wslTargetOf's files (the distro's variables that move them aren't
+// read), opened through \\wsl.localhost; one in a folder the distro
+// couldn't resolve a link of is given none, and says why.
 func subagentSpecOf(t *Target) (*subagentSpec, string) {
 	a := t.Agent
+	kind, _, _ := strings.Cut(a.ID, "@")
+	h, claude, codex, copilot := home(), claudeDir(), codexDir(), appdir.Getenv("COPILOT_HOME")
+	var unreached error
+	at := func(elem ...string) string { return filepath.Join(elem...) }
 	if a.WSL != "" {
-		return nil, wslNoSubagents
+		if err := a.Unreached(); err != nil {
+			return nil, err.Error()
+		}
+		h, copilot = a.Home, ""
+		claude, codex = filepath.Join(h, ".claude"), filepath.Join(h, ".codex")
+		at = func(elem ...string) string {
+			o, err := agent.WSLOpen(a, filepath.Join(elem...))
+			if err != nil && unreached == nil {
+				unreached = err
+			}
+			return o
+		}
+	}
+	if copilot == "" {
+		copilot = filepath.Join(h, ".copilot")
 	}
 	md := func(dir string, keys func(s *Subagent, skills, mcp []string) [][2]string) *subagentSpec {
 		return &subagentSpec{dir: dir, ext: ".md", render: func(s *Subagent, skills, mcp []string) []byte {
@@ -147,10 +185,10 @@ func subagentSpecOf(t *Target) (*subagentSpec, string) {
 	plain := func(s *Subagent, _, _ []string) [][2]string {
 		return [][2]string{{"name", yamlStr(s.Name)}, {"description", yamlStr(s.Description)}}
 	}
-	h := home()
-	switch a.ID {
+	var sp *subagentSpec
+	switch kind {
 	case "claude":
-		sp := md(filepath.Join(claudeDir(), "agents"), func(s *Subagent, skills, mcp []string) [][2]string {
+		sp = md(at(claude, "agents"), func(s *Subagent, skills, mcp []string) [][2]string {
 			kv := plain(s, nil, nil)
 			if len(skills) > 0 {
 				kv = append(kv, [2]string{"skills", yamlList(skills)})
@@ -161,23 +199,44 @@ func subagentSpecOf(t *Target) (*subagentSpec, string) {
 			if s.Effort != "" {
 				kv = append(kv, [2]string{"effort", s.Effort})
 			}
-			return kv
+			// a plugin subagent's tools (#6137), named as Claude Code
+			// sees them here
+			if len(s.tools) > 0 {
+				kv = append(kv, [2]string{"tools", yamlList(s.tools)})
+			}
+			if len(s.deny) > 0 {
+				kv = append(kv, [2]string{"disallowedTools", yamlList(s.deny)})
+			}
+			// the rest of a Claude Code file it was imported from
+			return withFront(kv, s.frontFor("claude"), func(e SubagentFront) bool {
+				return e.Key != "model" || claudeModelOK(e)
+			})
 		})
-		sp.skills, sp.mcp, sp.effort = true, true, true
-		return sp, ""
+		sp.skills, sp.mcp, sp.effort, sp.tools = true, true, true, true
 	case "codex":
-		return &subagentSpec{dir: filepath.Join(codexDir(), "agents"), ext: ".toml", render: codexRole, model: true, effort: true}, ""
+		sp = &subagentSpec{dir: at(codex, "agents"), ext: ".toml", render: codexRole, model: true, effort: true}
 	case "opencode":
-		// named by its file; mode subagent is for the main agent to call
-		return md(filepath.Join(filepath.Dir(a.Path), "agents"), func(s *Subagent, _, _ []string) [][2]string {
-			return [][2]string{{"description", yamlStr(s.Description)}, {"mode", "subagent"}}
-		}), ""
+		// named by its file; mode subagent is for the main agent to call,
+		// unless the OpenCode file it was imported from says another
+		has := openCodeProviders(a, h)
+		sp = md(at(filepath.Dir(a.Path), "agents"), func(s *Subagent, _, _ []string) [][2]string {
+			front, mode := s.frontFor("opencode"), "subagent"
+			for _, e := range front {
+				if v, ok := e.value().(string); e.Key == "mode" && ok && slices.Contains(openCodeModes, v) {
+					mode = v
+				}
+			}
+			kv := [][2]string{{"description", yamlStr(s.Description)}, {"mode", mode}}
+			return withFront(kv, front, func(e SubagentFront) bool {
+				return e.Key != "model" || openCodeModelOK(e, has)
+			})
+		})
 	case "gemini":
-		return md(filepath.Join(h, ".gemini", "agents"), plain), ""
+		sp = md(at(h, ".gemini", "agents"), plain)
 	case "qwen":
-		return md(filepath.Join(a.Dir, "agents"), plain), ""
+		sp = md(at(a.Dir, "agents"), plain)
 	case "droid":
-		sp := md(filepath.Join(a.Dir, "droids"), func(s *Subagent, _, mcp []string) [][2]string {
+		sp = md(at(a.Dir, "droids"), func(s *Subagent, _, mcp []string) [][2]string {
 			kv := plain(s, nil, nil)
 			if len(mcp) > 0 {
 				kv = append(kv, [2]string{"mcpServers", yamlList(mcp)})
@@ -185,21 +244,20 @@ func subagentSpecOf(t *Target) (*subagentSpec, string) {
 			return kv
 		})
 		sp.mcp = true
-		return sp, ""
 	case "grok":
-		return md(filepath.Join(a.Dir, "agents"), plain), ""
+		sp = md(at(a.Dir, "agents"), plain)
 	case "cursor":
-		return md(filepath.Join(h, ".cursor", "agents"), plain), ""
+		sp = md(at(h, ".cursor", "agents"), plain)
 	case "copilot":
-		d := appdir.Getenv("COPILOT_HOME")
-		if d == "" {
-			d = filepath.Join(h, ".copilot")
-		}
-		sp := md(filepath.Join(d, "agents"), plain)
+		sp = md(at(copilot, "agents"), plain)
 		sp.ext = ".agent.md"
-		return sp, ""
+	default:
+		return nil, "magpie can't give " + a.Name + " subagents: it reads none from a folder of its own"
 	}
-	return nil, "magpie can't give " + a.Name + " subagents: it reads none from a folder of its own"
+	if unreached != nil {
+		return nil, unreached.Error()
+	}
+	return sp, ""
 }
 
 // yamlStr is s as a YAML scalar: JSON's quoted string is one.
@@ -223,6 +281,10 @@ func frontmatter(kv [][2]string, body string) []byte {
 	var b strings.Builder
 	b.WriteString("---\n")
 	for _, p := range kv {
+		if p[0] == "" {
+			b.WriteString(p[1] + "\n") // a key as a file wrote it
+			continue
+		}
 		b.WriteString(p[0] + ": " + p[1] + "\n")
 	}
 	b.WriteString("---\n\n")
@@ -284,6 +346,11 @@ func (s *Subagent) check() error {
 			return fmt.Errorf("%s can't be given subagents", a)
 		}
 	}
+	// front matter is written in one agent's words, Claude Code's or
+	// OpenCode's
+	if len(s.Front) > 0 && s.Shape != "claude" && s.Shape != "opencode" {
+		return fmt.Errorf("front matter is for Claude Code or OpenCode, not %q", s.Shape)
+	}
 	return nil
 }
 
@@ -314,6 +381,11 @@ func (l *Library) renderSubagent(sp *subagentSpec, s *Subagent) []byte {
 			}
 		}
 	}
+	if sp.tools && len(s.Tools)+len(s.Disallowed) > 0 {
+		x := *s
+		x.tools, x.deny = l.subagentToolNames(s.Tools), l.subagentToolNames(s.Disallowed)
+		s = &x
+	}
 	return sp.render(s, skills, mcp)
 }
 
@@ -326,7 +398,7 @@ func (l *Library) syncSubagents(t *Target, b *backups, res *Result) {
 			want = append(want, s)
 		}
 	}
-	if len(a.Subagents) == 0 && len(want) == 0 {
+	if len(a.Subagents) == 0 && len(want) == 0 || res.unreached(t) {
 		return
 	}
 	sp, why := subagentSpecOf(t)
@@ -461,6 +533,10 @@ func SaveSubagent(old string, s Subagent) (*Result, error) {
 	s.Prompt = strings.TrimRight(strings.ReplaceAll(s.Prompt, "\r\n", "\n"), " \n\t")
 	s.Model = strings.TrimSpace(s.Model)
 	s.Effort = strings.ToLower(strings.TrimSpace(s.Effort))
+	// front matter cleared on the page: none, for no agent
+	if s.Front != nil && len(s.Front) == 0 {
+		s.Shape = ""
+	}
 	if err := s.check(); err != nil {
 		return nil, err
 	}
@@ -482,6 +558,14 @@ func SaveSubagent(old string, s Subagent) (*Result, error) {
 			// where it was imported from stays, its edits telling an
 			// import again to leave it alone
 			s.From, s.FromHash = was.From.clone(), was.FromHash
+			// a plugin subagent's tools, which the page doesn't edit
+			if s.Tools == nil && s.Disallowed == nil {
+				s.Tools, s.Disallowed = slices.Clone(was.Tools), slices.Clone(was.Disallowed)
+			}
+			// nor the front matter of the file it was imported from
+			if s.Front == nil {
+				s.Front, s.Shape = slices.Clone(was.Front), was.Shape
+			}
 			if was.file() == s.file() {
 				s.FileHash = was.FileHash
 			} else {
@@ -530,6 +614,44 @@ func SubagentAgentsSet(name string, agents []string) (*Result, error) {
 	})
 }
 
+// EverySubagentAgents gives every subagent of the library to the agents,
+// or takes every one from them, the others keeping theirs (chenxiang on
+// Discord: one agent's at once, not row by row), as EverySkillAgents.
+func EverySubagentAgents(agents []string, on bool) (*Result, error) {
+	if len(agents) == 0 {
+		return nil, errors.New("no agents to give the subagents to")
+	}
+	for _, a := range agents {
+		if base, _, _ := strings.Cut(a, "@wsl:"); !slices.Contains(SubagentAgents, base) {
+			return nil, fmt.Errorf("%s can't be given subagents", a)
+		}
+	}
+	return change(func(l *Library) error {
+		for _, s := range l.Subagents {
+			kept := slices.DeleteFunc(slices.Clone(s.Agents), func(a string) bool { return slices.Contains(agents, a) })
+			if on {
+				kept = append(kept, agents...)
+			}
+			c := *s
+			c.Agents = kept
+			if err := c.check(); err != nil {
+				return err
+			}
+			s.Agents = orNone(slices.Compact(slices.Sorted(slices.Values(kept))))
+		}
+		return nil
+	})
+}
+
+// namesSubagents says whether the library gives the agent id a subagent,
+// or holds a file of one it wrote there.
+func (l *Library) namesSubagents(id string) bool {
+	if a := l.Applied[id]; a != nil && len(a.Subagents) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(l.Subagents, func(s *Subagent) bool { return slices.Contains(s.Agents, id) })
+}
+
 // RemoveSubagents takes the subagents named out of the library, and the
 // files magpie wrote of them, still as it wrote them, out of every agent.
 func RemoveSubagents(names []string) (*Result, error) {
@@ -566,6 +688,9 @@ type SubagentView struct {
 	FileError string `json:"fileError,omitempty"`
 	// Problems are the agents it couldn't be given to, and why
 	Problems map[string]string `json:"problems,omitempty"`
+	// FrontLeft are the keys of its front matter no agent's file is
+	// given (frontLeft), for the page to name
+	FrontLeft []string `json:"frontLeft,omitempty"`
 }
 
 // SubagentAgentView is an agent the Subagents tab lists.
@@ -575,6 +700,9 @@ type SubagentAgentView struct {
 	Dir string `json:"dir,omitempty"`
 	No  string `json:"no,omitempty"`
 	WSL bool   `json:"wsl,omitempty"`
+	// Asleep is its WSL distro, stopped now: what is ticked for it is
+	// written there the next time the distro runs
+	Asleep string `json:"asleep,omitempty"`
 	// Skills and MCP: its subagents take skills, servers of their own;
 	// one that doesn't uses all the agent has
 	Skills bool `json:"skills,omitempty"`
@@ -589,9 +717,9 @@ type SubagentAgentView struct {
 
 // subagentsView is the Subagents page for these agents, and those in
 // stopped WSL distros (asleep) that the page lists by what magpie last
-// knew of them (asleepView): greyed as while their distro runs, since
-// magpie gives no agent in WSL subagents yet, and nothing of theirs opened
-// (#3896, #4238).
+// knew of them (asleepView): at the folder it last saw, with nothing of
+// theirs opened (#3896); a tick for one is written there the next time
+// its distro runs (Woken).
 func (l *Library) subagentsView(targets []*Target, asleep []*agent.Agent, of func(string) map[string]string) ([]SubagentView, []SubagentAgentView) {
 	agents := []SubagentAgentView{}
 	for _, t := range targets {
@@ -606,15 +734,31 @@ func (l *Library) subagentsView(targets []*Target, asleep []*agent.Agent, of fun
 		agents = append(agents, av)
 	}
 	for _, a := range asleep {
-		if base, _, _ := strings.Cut(a.ID, "@wsl:"); slices.Contains(SubagentAgents, base) && shapeOf(a) != nil {
-			agents = append(agents, SubagentAgentView{ID: a.ID, No: wslNoSubagents, WSL: true})
+		kind, _, _ := strings.Cut(a.ID, "@")
+		if !slices.Contains(SubagentAgents, kind) {
+			continue
 		}
+		sh := shapeOf(a)
+		if sh == nil && !l.namesSubagents(a.ID) {
+			continue
+		}
+		// what its subagents take is its kind's; where they are, what the
+		// distro had when it last ran
+		sp, _ := subagentSpecOf(&Target{Agent: &agent.Agent{ID: kind}})
+		av := SubagentAgentView{ID: a.ID, WSL: true, Asleep: a.WSL}
+		if sh != nil {
+			av.Dir = sh.Subagents
+		}
+		if sp != nil {
+			av.Skills, av.MCP, av.Model, av.Effort = sp.skills, sp.mcp, sp.model, sp.effort
+		}
+		agents = append(agents, av)
 	}
 	views := []SubagentView{}
 	for _, s := range l.Subagents {
 		c := *s
 		c.Agents = orNone(c.Agents)
-		sv := SubagentView{Subagent: &c, Problems: of("subagent:" + s.Name), Path: s.file(), FileError: subagentFileError(s)}
+		sv := SubagentView{Subagent: &c, Problems: of("subagent:" + s.Name), Path: s.file(), FileError: subagentFileError(s), FrontLeft: s.frontLeft()}
 		c.FileHash = ""
 		for id, a := range l.Applied {
 			for _, f := range a.Subagents {

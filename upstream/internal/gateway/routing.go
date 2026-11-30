@@ -2803,7 +2803,8 @@ type weighing struct {
 
 	// expires is when each free seat's quota is first lost (routes.Expires),
 	// by rest key: filled only when the routing weighs by plan
-	// (routes.Strategy.ByPlan, Free quota by expiry)
+	// (routes.Strategy.ByPlan, Free quota by expiry), a paid seat's too
+	// when it weighs by price as well (Free, then cheapest)
 	expires map[string]time.Time
 
 	// speed is each seat's speed lately, by restID (a group's heads can
@@ -3061,7 +3062,9 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			if seats[i].FreePlan {
 				wg.free[c.rest] = true
 			}
-			if wg.free[c.rest] {
+			// and a paid one's too where its price is weighed with it
+			// (Free, then cheapest: of two alike, the soonest lost first)
+			if wg.free[c.rest] || st.ByPrice {
 				if t := routes.Expires(seats[i]); !t.IsZero() {
 					wg.expires[c.rest] = t
 				}
@@ -3094,7 +3097,9 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 		}
 	}
 	if st.ByWindow {
-		// as roomy reads it: the provider's own, else the catalog's
+		// the window: the provider's own, else the catalog's (windowIn);
+		// roomy has already left out those that can't take the request
+		// at all (roomIn: a ChatGPT account takes up to its list's max)
 		served := sync.OnceValue(provider.Served)
 		wg.window = map[string]int{}
 		for i, c := range cs {

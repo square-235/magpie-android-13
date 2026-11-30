@@ -79,6 +79,9 @@ type message struct {
 	// Loads is a "load" event's models and how busy each is, a percent;
 	// -1 clears one (magpie.load in host.js)
 	Loads map[string]float64 `json:"loads"`
+	// Tags is a "tag" event's models and the tag each shows now, "" for
+	// none; nil gives the model its listed tag back (magpie.tag in host.js)
+	Tags map[string]*string `json:"tags"`
 	// Usage is a "usage" event's request, one the plugin sent its vendor
 	// on its own (magpie.usage in host.js)
 	Usage *OwnCall `json:"usage"`
@@ -1255,6 +1258,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		output.ErrRead()
 	}()
 
+	forgetTags() // a tag is what the running plugin says, before it says any
 	go h.read(output.Out)
 	go h.reap()
 	go h.writerLoop()
@@ -1285,6 +1289,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	if catalogPath == "" {
 		catalogPath = catalog.CachePath()
 	}
+	opts := settings.Load().PluginOptions
 	err = h.call(ictx, "init", map[string]any{
 		"authPath":      AuthPath(),
 		"modelsDevPath": catalogPath,
@@ -1292,7 +1297,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"directory":     settings.Dir(),
 		"config":        l.Config,
 		"prefer":        l.Prefer,
-		"options":       settings.Load().PluginOptions,
+		"options":       opts,
 		"plugins":       items,
 		"loadMillis":    pluginLoadWait.Milliseconds(),
 		"listMillis":    pluginListWait.Milliseconds(),
@@ -1309,6 +1314,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		return nil, crashed, fmt.Errorf("starting plugins: %w", err)
 	}
 	h.loaded = res.Plugins
+	noteHanded(opts)
 	noteTools(res.Plugins)
 	noteSearches(res.Plugins)
 	for _, p := range res.Plugins {
@@ -1423,8 +1429,15 @@ func drainStderr(r io.Reader) {
 	io.Copy(io.Discard, r)
 }
 
+// readBuf is the size of the reader on the host's stdout. host.js sends a
+// reply's bytes in frames of at most 64 KiB (MAX_FRAME), ~88 KB once in
+// base64 and a chunk line, so one ReadSlice holds every frame; a longer
+// line is read in parts by readLine. It was 1 MiB, held by every host for
+// as long as it ran, and written through by a stream's frames.
+const readBuf = 128 << 10
+
 func (h *host) read(out io.Reader) {
-	r := bufio.NewReaderSize(out, 1<<20)
+	r := bufio.NewReaderSize(out, readBuf)
 	for {
 		line, err := readLine(r, h.lineLimit())
 		if len(line) > 0 {
@@ -1532,7 +1545,9 @@ func (h *host) dispatch(m message) {
 				tell(func() { f(m.Provider, m.Account, m.Said) })
 			}
 		case "load":
-			noteLoads(m.Provider, m.Loads, time.Now())
+			noteLoads(m.Provider, m.Account, m.Loads, time.Now())
+		case "tag":
+			noteTags(m.Provider, m.Tags)
 		case "usage":
 			onUsageMu.Lock()
 			f := onUsage

@@ -346,7 +346,7 @@ async function readsNote(host) {
   if (!r || r.asked || r.gateway || !r.found?.length || !host.isConnected) return;
   const box = el("div", "reads-note");
   const names = r.found.map((x) => x.name).join(t(", "));
-  box.append(el("p", "", t("magpie reads no agent's session files until you allow it, so {names} calls aren't counted here yet.", { names })));
+  box.append(el("p", "", t("magpie reads no agent's session files until you allow it, so {names} calls aren't counted yet.", { names })));
   const go = el("button", "text primary", t("Count {names}", { names }));
   go.type = "button";
   go.onclick = async () => {
@@ -1085,7 +1085,7 @@ function renderUsage() {
   if (empty) {
     stats.classList.add("empty");
     const none = noCallsIn(period);
-    stats.append(el("div", "none", t(none, { n: periodHours(period) }) + " " + t("Calls through the gateway and the calls Claude Code's and Codex's own session files record are counted here, with no provider set up.")));
+    stats.append(el("div", "none", t(none, { n: periodHours(period) }) + " " + t("Calls through magpie are counted here. Agents' own calls are under Requests › not through magpie.")));
     readsNote(stats);
     $("#usageNote").textContent = "";
     $("#usageClear").hidden = true;
@@ -1819,6 +1819,23 @@ function renderCheckinAll() {
   b.title = t("Check in every account not checked in today, those of switched-off providers too; no provider is switched on");
   b.onclick = (e) => { e.stopPropagation(); checkinAll(); };
 }
+// checkinPressSaid: what a press came to, a count per kind (#3326), for
+// this page's Check in all and a card's Check in now (app.js)
+function checkinPressSaid(rs) {
+  const n = {};
+  let cr = 0;
+  for (const r of rs || []) {
+    const o = r.outcome, k = r.again || o === "inactive" || o === "ineligible" ? "Not available yet: {n}"
+      : o === "claimed" && r.asked ? "Claimed: {n}"
+      : o === "claimed" || o === "done" ? "Already checked in today: {n}"
+      : o === "captcha" || o === "own-app" ? "Check in in its own app: {n}" : "Check-in failed for {n} account(s)";
+    n[k] = (n[k] || 0) + 1;
+    if (r.asked && o === "claimed") cr += r.credit || 0;
+  }
+  const bad = n["Check-in failed for {n} account(s)"] || 0;
+  return { bad, text: Object.keys(n).map((k) => t(k === "Claimed: {n}" && cr ? "Claimed: {n} (+{credits} credits)" : k, { n: n[k], credits: Math.round(cr * 100) / 100 })).join(" · ") || t("Check-in status refreshed") };
+}
+
 // checkinAll checks in, three at a time, each account not checked in
 // today, once each, leaving every switch as it is; what came of it is
 // said once all have answered
@@ -2261,6 +2278,10 @@ function ledTierText(r) {
   const parts = [];
   if (r.tier_asked) parts.push(t("asked {tier}", { tier: r.tier_asked }));
   if (r.tier_sent && r.tier_sent !== r.tier_asked) parts.push(t("sent {tier}", { tier: r.tier_sent }));
+  // a fast tier that went out without it: the upstream turned it away and
+  // it was asked again at the usual speed (#8107), or its provider isn't
+  // sent tiers
+  else if (!r.tier_sent && ["priority", "ultrafast", "fast"].includes(r.tier_asked)) parts.push(t("not sent fast"));
   if (r.tier_served) parts.push(t("answered {tier}", { tier: r.tier_served }));
   return parts.join(" · ");
 }
@@ -2290,12 +2311,16 @@ function ledDetail(r) {
   add("Requested", r.req);
   {
     const local = r.source === "log";
-    const where = local ? (r.session_account || r.session_provider || t("Local session"))
+    // agy's own call on the sign-in magpie switched it to: the account
+    // and provider are magpie's record, not the file's
+    const where = r.signed_in ? t(r.signed_in.name)
+      : local ? (r.session_account || r.session_provider || t("Local session"))
       : [r.providerName && t(r.providerName), r.host].filter(Boolean).join(" · ");
     add("Provider", where);
   }
   // the subscription account that answered, or the key it was sent with
   if (r.source !== "log") add("Account", r.providerAccount || r.providerKeyName);
+  else if (r.signed_in) add("Account", r.session_account);
   // the id it went out under, when another than the model's (a variant a
   // plugin picked for the effort, a name set upstream): the model's on hover
   add("Sent", r.wire || r.model, r.wire ? "led-wire" : "", r.wire ? r.model + " → " + r.wire : "");
@@ -2381,6 +2406,19 @@ function ledDetail(r) {
     const masking = split && r.masking_ms > 0 ? Math.min(r.masking_ms, r.own_ms) : 0;
     if (masking) add("Masking", ledTook(masking));
     add("In magpie", ledTook((split ? r.own_ms : r.sent_ms) - masking));
+    // and of it, what a group's classifier kept it waiting, which only its
+    // route has (the ledger keeps no field for it): asked for a group's
+    // call that spent long enough in magpie to have asked one
+    if (split && r.route_id && window.routeDeciding && /^(group|auto)\//.test(r.req || "") && r.own_ms - masking >= 50) {
+      const own = dl.lastElementChild, ownDt = own.previousElementSibling;
+      window.routeDeciding(r.route_id, r.t).then((ms) => {
+        const dec = Math.min(Math.round(ms), r.own_ms - masking);
+        if (!(dec > 0) || own.parentNode !== dl) return;
+        dl.insertBefore(el("dt", "", t("Classifier")), ownDt);
+        dl.insertBefore(Object.assign(el("dd", "led-deciding", ledTook(dec)), { title: t("How long the routing group's classifier took to say which member this turn goes to") }), ownDt);
+        own.textContent = ledTook(r.own_ms - masking - dec);
+      });
+    }
     if (split) {
       if (r.retried_ms > 0) add("Tries that failed first", ledTook(r.retried_ms));
       if (r.queued_ms > 0) add("Waiting for a slot", ledTook(r.queued_ms));
@@ -2391,13 +2429,13 @@ function ledDetail(r) {
   }
   if (r.reasoning) add("Reasoning tokens", ledNum(r.reasoning));
   if (r.session_provider) add("Recorded provider ID", r.session_provider);
-  if (r.session_account) add("Session account", r.session_account);
+  if (r.session_account && !r.signed_in) add("Session account", r.session_account);
   if (r.source === "log" && r.session_account && r.session_official_login) add("Login method", t("Official login"));
   if (r.pricing_model) add("API price reference", r.pricing_model);
   // with the archive on, a request it has no copy of says so: from before
   // it was on, or not through the gateway
   if (!r.archive && !r.computer && (providers?.gateway?.archive?.on ?? state.settings?.requestArchive)) add("Request archive", t("Not archived"), "muted");
-  if (r.source === "log") add("Data source", t("Read from the agent's session file. The account is shown only when local metadata identifies it; no service provider is inferred."), "muted");
+  if (r.source === "log") add("Data source", t(r.signed_in ? "Read from the agent's session file. The account is the one magpie had signed agy in to when the call was made; the call went straight to Google, not through magpie." : "Read from the agent's session file. The account is shown only when local metadata identifies it; no service provider is inferred."), "muted");
   const detail = el("div", "led-detail");
   const box = el("div", "led-box");
   box.append(dl.childElementCount ? dl : el("span", "faint", t("Nothing more was kept of this request")));
@@ -2966,7 +3004,7 @@ function renderLedgerDash(l) {
   const gs = ledGroupSpeed(l);
   const ttft = ledTTFT(l) ? t("first token in {ms} on average", { ms: ledTook(ledTTFT(l)) }) + " · " + t(l.timed === 1 ? "{k} timed reply" : "{k} timed replies", { k: ledNum(l.timed) }) : t("no streamed replies timed");
   const speedCard = block("Output speed", gs ? gs.mainParts : "—", gs?.other ? line(gs.other) : null,
-    "", [gs?.title, t("All output tokens the vendor counted, reasoning and tool calls included, a second from the first output to the end, over the streamed replies") + ". " + t("A reply that reasoned with no sign in its stream of when counts only its answer, from its first text")].filter(Boolean).join("\n"));
+    "", [gs?.title, t("All output tokens the vendor counted, reasoning and tool calls included, a second from the first output to the end, over the streamed replies") + ". " + t("A reply whose stream didn't show its reasoning being written is timed from when its request went out")].filter(Boolean).join("\n"));
   speedCard.append(Object.assign(line(ttft), { className: "sub ttft" }));
   drawLedTrend();
 }
@@ -4013,11 +4051,13 @@ function renderLedger() {
       : search ? [r.providerName && t(r.providerName), r.host, r.providerKeyName].filter(Boolean).join(" · ") || "—"
       : t(r.providerName) + (r.host ? " · " + r.host : "");
     // the provider's logo before its name, as on the Routing page (Jiabubu
-    // on Discord); a session file's record names none for sure
-    const face = !local && providers.find((p) => p.id === r.provider);
+    // on Discord); a session file's record names none for sure, but
+    // agy's own call on the sign-in magpie switched it to is that
+    // provider's (signed_in)
+    const face = r.signed_in || (!local && providers.find((p) => p.id === r.provider));
     const line = el("div", "where-line");
     line.append(...(face ? [icon(face.icon || "generic")] : []), el("div", "where-name", where));
-    const wc = td(line, "where", where);
+    const wc = td(line, "where", r.signed_in ? t(r.signed_in.name) + " · " + where : where);
     const badges = el("div", "source-badges");
     if (local && r.session_account && r.session_official_login) {
       const badge = el("span", "src official", t("OFFICIAL"));
@@ -4038,7 +4078,8 @@ function renderLedger() {
     // that: a row whose name already says it has nothing to add
     if (local && (r.session_account || r.session_provider)) {
       const k = el("span", "src local", t("Local session"));
-      k.title = r.session_provider
+      k.title = r.signed_in ? t("Read from the agent's session file. The account is the one magpie had signed agy in to when the call was made; the call went straight to Google, not through magpie.")
+        : r.session_provider
         ? t("Read from the agent's session file, which names the provider it was set up to call. The name shown is that record, not a route magpie saw.")
         : t("Read from the agent's session file. The account is shown only when local metadata identifies it; no service provider is inferred.");
       badges.append(k);
@@ -4299,6 +4340,13 @@ function sessCtxLine(s, shown) {
 // what the gateway sent its calls to, at what reasoning; line(label, value)
 // adds a line of the details
 function sessUsageDetail(d, s, line) {
+  // a conversation with subagents of its own sessions: the row's whole,
+  // then the session's own share, whose models follow
+  if (s.whole) {
+    const spent = (x) => [t("{n} tokens", { n: fmtN(usageTokens(x)) }), x.cache_read ? t("{n} cached", { n: fmtN(x.cache_read) }) : "", sessCost(x)].filter(Boolean).join(" · ");
+    line(t("Total"), spent(s.whole));
+    line(t(s.role === "subagent" ? "Subagent" : "Main agent"), spent(s));
+  }
   if (s.models?.length) {
     const m = el("div", "sess-models");
     for (const x of s.models) {
@@ -4738,9 +4786,15 @@ function hexA(hex, a) {
   return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
 }
 const sessKey = (s) => s.agent + ":" + s.id;
+// what a row shows a session spent: the whole conversation, its subagents
+// that are sessions of their own (Codex's threads) summed in (s.whole,
+// shangyuan0818 on X), else its own. The page's totals never add rows up:
+// they are the stats', where each subagent counts once, as itself.
+const sessWhole = (s) => s.whole || s;
 // counted the way the tokens tiles count, cache and all when the reader
-// asked for it (#2591); both lists' rows spend it (sessSpent)
-const sessTokens = (s) => usageTokens(s);
+// asked for it (#2591); both lists' rows spend it (sessSpent), the whole
+// conversation's
+const sessTokens = (s) => usageTokens(sessWhole(s));
 // a session's cost: "—" when none of its models has a known price
 function sessCost(s) {
   if (!s.models.some((m) => m.priced && (m.input || m.output || m.cache_read || m.cache_write))) return "—";
@@ -5594,13 +5648,14 @@ function sessBars(box, title, items, cur, choose, name, menu) {
 // of its row: the Usage page's list and the Sessions page's (#752)
 function sessSpent(s) {
   const tokens = sessTokens(s);
+  const w = sessWhole(s);
   const num = el("div", "num" + (tokens ? "" : " none"));
   num.append(el("b", "", tokens ? fmtN(tokens) : "—"));
-  if (tokens) num.append(el("small", "", t("{a} in · {b} out", { a: fmtN(s.input), b: fmtN(s.output) }) + (s.cache_read ? " · " + t("{n} cached", { n: fmtN(s.cache_read) }) : "")));
-  const sc = sessCost(s);
+  if (tokens) num.append(el("small", "", t("{a} in · {b} out", { a: fmtN(w.input), b: fmtN(w.output) }) + (w.cache_read ? " · " + t("{n} cached", { n: fmtN(w.cache_read) }) : "")));
+  const sc = sessCost(w);
   const cost = el("div", "cost" + (sc === "—" ? " none" : ""), sc);
-  if (sc === "—") cost.title = t("No known price for {models}", { models: sessModelNames(s.models.map((m) => m.model)) || "—" });
-  else if (s.unpriced) cost.title = t("Not counted: {models}, with no known price", { models: sessModelNames(s.models.filter((m) => !m.priced).map((m) => m.model)) });
+  if (sc === "—") cost.title = t("No known price for {models}", { models: sessModelNames(w.models.map((m) => m.model)) || "—" });
+  else if (w.unpriced) cost.title = t("Not counted: {models}, with no known price", { models: sessModelNames(w.models.filter((m) => !m.priced).map((m) => m.model)) });
   return [num, cost];
 }
 

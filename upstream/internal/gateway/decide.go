@@ -146,11 +146,15 @@ func jevBody(model string, intents []string, work map[string]string, prev before
 				levels[in] = w
 			}
 		}
-		qs["intent"] = map[string]any{"type": "choice", "instructions": intentAsk(prev), "criteria": criteria}
+		redo := ""
+		if k := redoKind(intents, prev); k != "" {
+			redo = " A `message` that says `previous_assistant_reply` was wrong, didn't work or missed what was asked, or asks again for something already asked, is \"" + k + "\", even when it is short."
+		}
+		qs["intent"] = map[string]any{"type": "choice", "instructions": intentAsk(prev) + redo, "criteria": criteria}
 		// One kind is no scale, and a choice of one option is no question:
 		// Clef turns it away, failing the whole call
 		if len(intents) > 1 {
-			qs["level"] = map[string]any{"type": "choice", "instructions": levelAsk(prev, work != nil), "criteria": levels}
+			qs["level"] = map[string]any{"type": "choice", "instructions": levelAsk(prev, work != nil) + redo, "criteria": levels}
 		}
 
 	}
@@ -191,6 +195,9 @@ func jevState(prev before, effort bool, text string) map[string]string {
 	if prev.Reply != "" {
 		st["previous_assistant_reply"] = prev.Reply
 	}
+	if prev.Tools != "" {
+		st["recent_tool_results"] = prev.Tools
+	}
 	return st
 }
 
@@ -218,10 +225,17 @@ func priorAsk(prev before) string {
 	if prev.Reply != "" {
 		keys = append(keys, "`previous_assistant_reply` (the assistant's last reply before it)")
 	}
+	if prev.Tools != "" {
+		keys = append(keys, "`recent_tool_results` (the assistant's latest tool calls, each with what it gave back)")
+	}
 	if len(keys) == 0 {
 		return ""
 	}
-	return " " + strings.Join(keys, " and ") + " are context only: judge the `message`, and when it is short or vague (go on, yes, fix that, 继续) judge the work it asks for in that context."
+	list := keys[0]
+	if n := len(keys); n > 1 {
+		list = strings.Join(keys[:n-1], ", ") + " and " + keys[n-1]
+	}
+	return " " + list + " are context only: judge the `message`, and when it is short or vague (go on, yes, fix that, 继续) judge the work it asks for in that context."
 }
 
 // levelAsk is intentAsk for levels, which, told what each is for, are
@@ -488,7 +502,7 @@ func (s *Server) askJev(ctx context.Context, wait time.Duration, p provider.Prov
 	// remote Jev is none of those members
 	if !p.SkipsRedaction() {
 		var err error
-		if text, prev.User, prev.Reply, err = maskedState(ctx, text, prev.User, prev.Reply); err != nil {
+		if text, prev.User, prev.Reply, prev.Tools, err = maskedState(ctx, text, prev.User, prev.Reply, prev.Tools); err != nil {
 			return verdict{}, err // fails closed: never sent unmasked
 		}
 	}
@@ -506,9 +520,11 @@ func (s *Server) askJev(ctx context.Context, wait time.Duration, p provider.Prov
 	return readJev(b, intents, l.levels, prev, effort)
 }
 
-// maskedState masks what Jev is told of a turn, each as maskedText does.
-func maskedState(ctx context.Context, text, user, reply string) (string, string, string, error) {
-	out := [3]string{text, user, reply}
+// maskedState masks what Jev is told of a turn, each as maskedText does:
+// the message, the turn before, and the latest tool calls with what they
+// gave back (a command's token, a printed .env).
+func maskedState(ctx context.Context, text, user, reply, tools string) (string, string, string, string, error) {
+	out := [4]string{text, user, reply, tools}
 	var all maskHits
 	for i, v := range out {
 		if v == "" {
@@ -516,13 +532,13 @@ func maskedState(ctx context.Context, text, user, reply string) (string, string,
 		}
 		_, m, h, err := maskTextHits(ctx, v)
 		if err != nil {
-			return "", "", "", err
+			return "", "", "", "", err
 		}
 		out[i] = m
 		all.add(h)
 	}
 	noteMasked(nil, "decide", all, strings.Join(out[:], "\n"), 0, "", "")
-	return out[0], out[1], out[2], nil
+	return out[0], out[1], out[2], out[3], nil
 }
 
 // systemOne posts body to p's System One API and returns the answer,
@@ -553,7 +569,7 @@ func (s *Server) systemOne(ctx context.Context, p provider.Provider, model strin
 		rec.Status, rec.Error, out = http.StatusBadGateway, err.Error(), err
 	case status >= 300:
 		rec.Error = provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status)))
-		out = decideRefused{fmt.Errorf("%s: %s", p.Name, rec.Error), status, header, b}
+		out = decideRefused{errors.New(nameOnce(p, rec.Error)), status, header, b}
 	default:
 		var use struct {
 			Model string `json:"model"` // the one that answered, when the reply says

@@ -333,8 +333,12 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.LANKeyID = cur.LANKeyID
 	// Bark has its own route (bark); the page never sees its key
 	in.BarkServer, in.BarkKey, in.BarkDaily = cur.BarkServer, cur.BarkKey, cur.BarkDaily
-	// and Telegram and Discord theirs (alert-channels)
+	// and Telegram, Discord and Pushover theirs (alert-channels)
 	in.TelegramToken, in.TelegramChat, in.DiscordWebhook = cur.TelegramToken, cur.TelegramChat, cur.DiscordWebhook
+	in.TelegramAPI = cur.TelegramAPI
+	in.PushoverToken, in.PushoverUser = cur.PushoverToken, cur.PushoverUser
+	// and the update webhook its own (update-hook)
+	in.UpdateHook, in.UpdateHookToken = cur.UpdateHook, cur.UpdateHookToken
 
 	in.Port = cur.Port                           // set on its own (port), which moves the gateway
 	in.CORSOrigins = cur.CORSOrigins             // set on its own (cors)
@@ -455,6 +459,12 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CodexCreditsFirst = cur.CodexCreditsFirst // and which before another account
 	// and each Codex account's own daily warm-up (codex-warm-at)
 	in.CodexWarmAtOf = cur.CodexWarmAtOf
+	// the zones the times of day were typed in: the browser's, sent as
+	// clockZone (not a setting), for each this save changes. The CLI
+	// sends none, so a time it sets is on this computer's clock.
+	var zone string
+	_ = json.Unmarshal(fields["clockZone"], &zone)
+	in.ClocksSetIn(cur, zone)
 	// and the text size, which the keyboard changes too (text-size)
 	in.TextSize = cur.TextSize
 	// and the quick panel's shortcut, set on its own (panel-shortcut)

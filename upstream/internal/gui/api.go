@@ -31,6 +31,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/applog"
 	"github.com/yetone/magpie/internal/autostart"
 	"github.com/yetone/magpie/internal/bark"
@@ -45,6 +46,7 @@ import (
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/library"
+	"github.com/yetone/magpie/internal/masking"
 	"github.com/yetone/magpie/internal/mcpauth"
 	"github.com/yetone/magpie/internal/middleware"
 	"github.com/yetone/magpie/internal/netproxy"
@@ -195,6 +197,25 @@ type fieldJSON struct {
 	// groups doesn't, each with why (provider.UnservedGroups): its
 	// picker shows them, not to be picked
 	Unserved []unservedJSON `json:"unserved,omitempty"`
+	// Setting is a plugin agent's own setting's row (agent.Field.Setting)
+	Setting *settingJSON `json:"setting,omitempty"`
+}
+
+// settingJSON is how the Settings box draws a plugin agent's own setting:
+// its words as the plugin gives them, by language too, its kind, its
+// default as the field's value is written, the file and key path it is in,
+// and its options.
+type settingJSON struct {
+	Type     string                    `json:"type"`
+	Label    string                    `json:"label"`
+	Labels   map[string]string         `json:"labels,omitempty"`
+	Hint     string                    `json:"hint,omitempty"`
+	Hints    map[string]string         `json:"hints,omitempty"`
+	Default  string                    `json:"default"`
+	Advanced bool                      `json:"advanced,omitempty"`
+	File     string                    `json:"file"`
+	Path     string                    `json:"path"`
+	Options  []agentplug.SettingOption `json:"options,omitempty"`
 }
 
 // unservedJSON is a routing group a model field doesn't offer: its value
@@ -282,6 +303,10 @@ type agentJSON struct {
 	// Failover: not connected, yet its requests go through magpie for
 	// account failover alone (agent.Agent.FailingOver, #1385)
 	Failover bool `json:"failover,omitempty"`
+	// Through: not connected, yet on magpie through this app's gateway,
+	// which it reads and can't stay off alone (agent.Agent.ThroughApp:
+	// agy and the Antigravity app, KorwinTeo on X)
+	Through string `json:"through,omitempty"`
 	// CLIMissing: its settings are here, its CLI isn't (#843), which
 	// the row says with none of its settings offered (#2177), and Install
 	// another agent offers it again where magpie knows how
@@ -555,6 +580,11 @@ type settingsJSON struct {
 	// (RedactRouteTo): those whose every route is set to go unmasked
 	// (gateway.MaskRoute)
 	MaskRouteModels []modelRef `json:"maskRouteModels"`
+	// every masking setting as Settings › Privacy's Copy writes it
+	// (masking.ExportText), and its fingerprint (masking.Fingerprint),
+	// which two magpies that mask alike share; "" when nothing is masked
+	MaskingSet   string `json:"maskingSet"`
+	MaskingPrint string `json:"maskingPrint"`
 	// the providers the user set to Send requests unmasked
 	// (provider.SkipsRedaction), listed in Settings › Privacy, each a way
 	// to its editor, so the switch is found from where masking is
@@ -606,7 +636,8 @@ type settingsJSON struct {
 	// Discord)
 	SearchFailed *searchFailedJSON `json:"searchFailed,omitempty"`
 	// the providers on that aren't offered, as they can't search the web
-	// by themselves (#825)
+	// by themselves (#825); not one whose sign-in a search API on the
+	// list searches with (agy-cli's agy, Kayphoon on Discord)
 	SearchLeftOut []string `json:"searchLeftOut,omitempty"`
 	// the GitHub token the library asks GitHub with, masked, and where it
 	// is from ("settings", GITHUB_TOKEN or GH_TOKEN); never the token
@@ -621,6 +652,17 @@ type settingsJSON struct {
 	// either (gandli on X)
 	TelegramSet bool `json:"telegramSet,omitempty"`
 	DiscordSet  bool `json:"discordSet,omitempty"`
+	// whether Pushover's token and user key are set; never either
+	// (VersunPan on X)
+	PushoverSet bool `json:"pushoverSet,omitempty"`
+	// the update webhook a container calls to be updated (update.Hook):
+	// its host alone, never its path, query or token; UpdateHookEnv, it
+	// is MAGPIE_UPDATE_HOOK's; UpdateHookShow, magpie runs in a container,
+	// where Settings › About offers it
+	UpdateHookHost     string `json:"updateHookHost,omitempty"`
+	UpdateHookTokenSet bool   `json:"updateHookTokenSet,omitempty"`
+	UpdateHookEnv      bool   `json:"updateHookEnv,omitempty"`
+	UpdateHookShow     bool   `json:"updateHookShow,omitempty"`
 	// where other machines reach the gateway while it is shared
 	LANURLs []string `json:"lanURLs,omitempty"`
 	// LANURLs are a container's own addresses, not the host's: the page
@@ -774,7 +816,11 @@ func searchState(s *settingsJSON) {
 		names[e.ID] = cmp.Or(e.Name, e.Model)
 	}
 	s.SearchAPIs, s.SearchVendors = []searchAPIJSON{}, []searchVendorJSON{}
+	listed := map[string]bool{} // the search APIs on the list, not switched off
 	for _, a := range provider.StoredSearchAPIs() {
+		if !a.Off {
+			listed[a.Vendor] = true
+		}
 		j := searchAPIJSON{Vendor: a.Vendor, Name: a.Name(), URL: a.URL, Ready: a.Ready(), Keys: len(a.Keys()), Pick: a.Pick, Quota: gateway.CanReadSearchQuota(a), Off: a.Off, Mix: a.Mix}
 		if a.Key != "" {
 			j.Key = a.MaskedKey()
@@ -789,6 +835,11 @@ func searchState(s *settingsJSON) {
 		}
 		s.SearchAPIs = append(s.SearchAPIs, j)
 	}
+	// the providers whose sign-in a search API on the list searches with
+	// (agy-cli's agy): they search the web, as that API, so they aren't
+	// named among the left out, though no model of theirs searches by
+	// itself (Kayphoon on Discord)
+	apiSearches := map[string]bool{}
 	for _, v := range provider.AllSearchVendors() {
 		j := searchVendorJSON{ID: v.ID, Name: v.Name, KeysURL: v.KeysURL, NeedURL: v.WantsURL(), KeyOptional: v.KeyOptional, Base: v.Base}
 		if v.Auth != "" {
@@ -797,6 +848,9 @@ func searchState(s *settingsJSON) {
 			if p != nil {
 				j.Auth.SignedIn = true
 				j.Auth.On = gateway.SearchAccountsOn(*p)
+				if listed[v.ID] {
+					apiSearches[p.ID] = true
+				}
 			}
 		}
 		s.SearchVendors = append(s.SearchVendors, j)
@@ -821,7 +875,7 @@ func searchState(s *settingsJSON) {
 		s.SearchRelays = append(s.SearchRelays, p.Name)
 	}
 	for _, p := range provider.All() {
-		if p.On() && !slices.ContainsFunc(s.SearchChoices, func(c searchChoiceJSON) bool { return c.ID == p.ID }) && !slices.Contains(s.SearchRelays, p.Name) {
+		if p.On() && !apiSearches[p.ID] && !slices.ContainsFunc(s.SearchChoices, func(c searchChoiceJSON) bool { return c.ID == p.ID }) && !slices.Contains(s.SearchRelays, p.Name) {
 			s.SearchLeftOut = append(s.SearchLeftOut, p.Name)
 		}
 	}
@@ -925,6 +979,13 @@ func settingsState() settingsJSON {
 	s.BarkKeySet, s.BarkKey = strings.TrimSpace(s.BarkKey) != "", ""
 	s.TelegramSet, s.TelegramToken = strings.TrimSpace(s.TelegramToken) != "", ""
 	s.DiscordSet, s.DiscordWebhook = strings.TrimSpace(s.DiscordWebhook) != "", ""
+	s.PushoverSet = strings.TrimSpace(s.PushoverToken) != "" && strings.TrimSpace(s.PushoverUser) != ""
+	s.PushoverToken, s.PushoverUser = "", ""
+	if h := update.HookOf(s.Settings); h.On() {
+		s.UpdateHookHost, s.UpdateHookTokenSet, s.UpdateHookEnv = h.Host(), h.Token != "", h.Env
+	}
+	s.UpdateHook, s.UpdateHookToken = "", ""
+	s.UpdateHookShow = inContainer()
 	// the GitHub token, masked, and where the library's requests take one
 	// from: Settings, or the environment variable named
 	own := strings.TrimSpace(s.GitHubToken)
@@ -994,6 +1055,7 @@ func settingsState() settingsJSON {
 			s.VisionNotMarked = append(s.VisionNotMarked, cmp.Or(e.Provider.Name, e.Provider.ID))
 		}
 	}
+	s.MaskingSet, s.MaskingPrint = masking.ExportText(s.Settings), masking.Fingerprint(s.Settings)
 	s.TitleModels, s.MaskRouteModels = []modelRef{}, []modelRef{}
 	// only a provider or a group set to go unmasked can take one (most have none)
 	unmaskedAny := slices.ContainsFunc(provider.All(), provider.Provider.SkipsRedaction) ||
@@ -1456,6 +1518,13 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if err := a.Pick(f.Key, strings.TrimSpace(in.Value)); err != nil {
 			fail(rw, err)
 			return
+		}
+		// moved to its other wiring (Codex's applies to): the notice is
+		// that one's
+		if f.Rewire != nil {
+			if now, err := agent.Find(in.Agent); err == nil {
+				a = now
+			}
 		}
 		if !wired {
 			resumeOnWire(a)
@@ -2492,12 +2561,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// a Codex account's own daily warm-up time: "06:00", "off", or "" to
 	// follow the one for all (#957)
 	mux.HandleFunc("POST /api/settings/codex-warm-at", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ User, At string }
+		var in struct{ User, At, Zone string } // Zone: the browser's, the time's (plugins#1346)
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
 			return
 		}
-		if err := provider.SetCodexWarmAt(in.User, in.At); err != nil {
+		if err := provider.SetCodexWarmAt(in.User, in.At, in.Zone); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -3131,12 +3200,14 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	})
 	// the Bark target every alert also goes to, and the time of the daily
 	// summary (EV_John_Liu on X). A field left out stays; the key, "" takes it
-	// away. The key is written and never read back by the page.
+	// away. The key is written and never read back by the page. zone is
+	// the browser's, which the time was typed in (plugins#1346).
 	mux.HandleFunc("POST /api/settings/bark", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Server *string `json:"server"`
 			Key    *string `json:"key"`
 			Daily  *string `json:"daily"`
+			Zone   string  `json:"zone"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -3151,6 +3222,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		if in.Daily != nil {
 			s.BarkDaily = *in.Daily
+			s.SetClockZone(settings.ClockBarkDaily, in.Zone)
 		}
 		if err := settings.CheckBark(s.BarkServer, s.BarkKey, s.BarkDaily); err != nil {
 			fail(rw, err)
@@ -3180,15 +3252,21 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, map[string]bool{"ok": true})
 	})
-	// a Telegram bot's token and chat, and a Discord webhook, that every
-	// alert and the daily summary also go to (gandli on X). A field left
-	// out stays; "" takes it away. The token and the webhook are written
-	// and never read back by the page.
+	// a Telegram bot's token and chat, a Discord webhook (gandli on X) and
+	// Pushover's token and user key (VersunPan on X), that every alert and
+	// the daily summary also go to. A field left out stays; "" takes it
+	// away. The tokens, the webhook and the user key are written and never
+	// read back by the page. telegramAPI is the Bot API server Telegram's
+	// go to, "" Telegram's own (Hexguu on X); it is no secret, and Save
+	// checks it and keeps it with no slash at its end.
 	mux.HandleFunc("POST /api/settings/alert-channels", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			TelegramToken  *string `json:"telegramToken"`
 			TelegramChat   *string `json:"telegramChat"`
+			TelegramAPI    *string `json:"telegramAPI"`
 			DiscordWebhook *string `json:"discordWebhook"`
+			PushoverToken  *string `json:"pushoverToken"`
+			PushoverUser   *string `json:"pushoverUser"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -3201,14 +3279,27 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if in.TelegramChat != nil {
 			s.TelegramChat = *in.TelegramChat
 		}
+		if in.TelegramAPI != nil {
+			s.TelegramAPI = *in.TelegramAPI
+		}
 		if in.DiscordWebhook != nil {
 			s.DiscordWebhook = *in.DiscordWebhook
+		}
+		if in.PushoverToken != nil {
+			s.PushoverToken = *in.PushoverToken
+		}
+		if in.PushoverUser != nil {
+			s.PushoverUser = *in.PushoverUser
 		}
 		if err := settings.CheckTelegram(s.TelegramToken, s.TelegramChat); err != nil {
 			fail(rw, err)
 			return
 		}
 		if err := settings.CheckDiscord(s.DiscordWebhook); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.CheckPushover(s.PushoverToken, s.PushoverUser); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -3219,8 +3310,40 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
-	// a message to the saved Telegram chat or Discord webhook, to see that
-	// it arrives
+	// the update webhook a container calls to be updated (update.Hook;
+	// Sunwuyuan on Discord), and its token: written and never read back by
+	// the page, as the alert channels' are. A field left out stays; ""
+	// takes it away, and the address taken away takes its token too.
+	mux.HandleFunc("POST /api/settings/update-hook", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Hook  *string `json:"hook"`
+			Token *string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		s := settings.Load()
+		if in.Hook != nil {
+			if s.UpdateHook = strings.TrimSpace(*in.Hook); s.UpdateHook == "" {
+				s.UpdateHookToken = ""
+			}
+		}
+		if in.Token != nil {
+			s.UpdateHookToken = *in.Token
+		}
+		if err := settings.CheckUpdateHook(s.UpdateHook, s.UpdateHookToken); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// a message to the saved Telegram chat, Discord webhook or Pushover
+	// user, to see that it arrives
 	mux.HandleFunc("POST /api/alert-channels/test", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			To string `json:"to"`
@@ -3236,7 +3359,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 				c = &x
 			}
 		}
-		name := map[string]string{"telegram": "Telegram", "discord": "Discord"}[in.To]
+		name := map[string]string{"telegram": "Telegram", "discord": "Discord", "pushover": "Pushover"}[in.To]
 		if name == "" {
 			fail(rw, fmt.Errorf("no such alert channel: %q", in.To))
 			return
@@ -3570,6 +3693,8 @@ func held(h http.Handler) http.Handler {
 func stateSettings(s settings.Settings) settings.Settings {
 	s.Proxies, s.LANKey, s.BarkKey, s.GitHubToken = nil, "", "", ""
 	s.TelegramToken, s.DiscordWebhook = "", ""
+	s.PushoverToken, s.PushoverUser = "", ""
+	s.UpdateHook, s.UpdateHookToken = "", ""
 	return s
 }
 
@@ -3625,6 +3750,9 @@ func state() stateJSON {
 		} else {
 			aj.Source = a.Source()
 			aj.Failover = a.FailingOver != nil && a.FailingOver()
+			if a.ThroughApp != nil {
+				aj.Through = a.ThroughApp()
+			}
 		}
 		if a.ID == "codex" && a.WSL == "" {
 			aj.AppSnag = provider.CodexAppSnagged()
