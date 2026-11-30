@@ -129,8 +129,8 @@ func (a *Agent) Apply(key, v string) error {
 		return nil
 	}
 	// a found group named by its old id is written as it is listed now,
-	// auto/<model> (autoref.go)
-	if pub, ok := a.publicValue(v); ok {
+	// auto/<model> (autoref.go); the user's own setting is as they wrote it
+	if pub, ok := a.publicValue(v); ok && !f.Own {
 		v = pub
 	}
 	was := a.Values()
@@ -643,6 +643,9 @@ func (a *Agent) Pick(key, v string) error {
 			return err
 		}
 		return a.Apply(key, value)
+	}
+	if f := a.Field(key); f != nil && f.Rewire != nil {
+		return f.Rewire(v)
 	}
 	// the user's own setting never connects the agent to magpie
 	if f := a.Field(key); f != nil && !f.Own && !a.Wired() {

@@ -358,6 +358,17 @@ tag and not the browser's. Chromium and WebKit, at 1100px and 390px.
 `TestDatesFollowGUILanguage` (Go, run in CI) fails on any formatting call in
 the assets given no locale, `[]` or `undefined`.
 
+`codex-scope.test.cjs` checks Codex's "applies to" on the window's opened,
+connected Codex row (wendy94ji1 on X): the row, its picker and the status
+line say All of Codex and codex -p magpie only in the page's language, the
+pick posts the scope and the status line says to start `codex -p magpie`,
+and a refusal is said in the page's language. Chromium and WebKit, in
+English, Chinese, Traditional Chinese, Japanese and German; the API is faked.
+
+```sh
+node --test internal/gui/tests/codex-scope.test.cjs
+```
+
 `agent-disconnect-preview.test.cjs` checks the disconnect confirmation's
 file previews fill the body instead of the editor's label column. omp and
 Codex previews, restored values, expanding hidden lines, scrolling, Cancel,
@@ -428,6 +439,16 @@ the rest stay under the models; a plugin with no placement, or one magpie
 doesn't know, drawn as before; the note with the first block only; the top
 switch saved like any other. Chromium and WebKit, 1100 and 420 wide, every
 language.
+
+`plugin-agent-settings.test.cjs` checks the settings a plugin's agent
+declares (`agent.settings`, FremontDango's claude-split): the everyday ones
+in its Settings box in the plugin's order, the rest under Advanced, folded;
+the plugin's label and hint in the reader's language (zh-TW taking zh, the
+rest the plain words); a toggle and two short choices as segments showing
+the default, a four-way choice in the app's menu and a line of text; the
+default picked again posting nothing, each other pick posting /api/set; no
+native select, and every row fitting the sheet. Chromium and WebKit, 1100
+and 390 wide, in en, zh, zh-TW, ja and de, with the API faked.
 
 `plugin-move-overflow.test.cjs` checks a Plugins card that offers a
 built-in's accounts: the button is one word beside the name, as Install is
@@ -1307,6 +1328,13 @@ opened again with the heights known, no card in sight may move. All five
 languages, 1100px and 420px, Chromium and WebKit; the API is faked.
 `MAGPIE_ASSETS` selects older assets for the failing comparison.
 
+`usage-quota-head-fit.test.cjs` checks Usage's Allowances head at 900px and
+420px on desktop, in all five languages and both engines, with a single
+DeepSeek balance card and with Used/Left present (#8175). The Cards/Table
+switch, Mask and the other controls stay in the window and take clicks, and
+the page, view and head do not scroll sideways. `MAGPIE_ASSETS` selects older
+assets for the failing comparison.
+
 `usage-sessions-agents-fit.test.cjs` checks Usage › Sessions with 15 agents
 (#929): the agent filter is a menu button like the model and folder ones, no
 segment per agent; at 860 and 560 wide nothing scrolls sideways and the three
@@ -1439,6 +1467,14 @@ ranking, each named by both with the provider's icon and its own first token,
 the faster first by Speed though fewer requests went to it. A click lists that
 provider's requests of that model (provider and model both asked for), a click
 again all of them, and the page doesn't move. English and Chinese.
+
+`usage-chart-hover-split.test.cjs` checks the Requests tab's chart tooltip
+after a while of polls (GoForceX on X: after the page had been open a while,
+the hover showed nothing until a reload). On a faked clock the page polls for
+minutes, the split goes to "Model · provider", and for each metric the
+pointer over a column shows both providers' parts with no page error, and
+the tooltip goes when the pointer leaves. Chromium and WebKit, all five
+languages.
 
 `usage-chart-axis.test.cjs` checks the usage chart's side labels, in the
 window's Requests tab (1180 and 560 wide) and the tray panel's Usage tab (440
@@ -2348,6 +2384,13 @@ from `make test` (which is Go only) and from the UI preview workflow (which
 only records screenshots).
 The Test workflow does not run this suite.
 
+`quota-refresh-plan-balance.test.cjs` refreshes an Ollama Cloud key whose
+plan and credits are two cards of one account (one key, and two named keys),
+alone and with an older whole-page read landing under it, and checks that the
+page keeps one card a key, each card replaced by its own reading, in English
+and Chinese on Chromium and WebKit. `MAGPIE_QUOTA_ASSETS` points it at an
+older asset directory to see it fail. The API is faked.
+
 `quota-refresh-order.test.cjs`, `usage-stale-answer.test.cjs` and
 `providers-fetching-retry.test.cjs` use Node's VM and need no browser. Set
 `MAGPIE_APP_JS` to another revision's `app.js` to run their behavior checks
@@ -2843,12 +2886,16 @@ under the editor's AccessKey ID (`ALI_RAM`), in the reader's language, and
 the Secret's hint no longer says any Model Studio RAM user will do. A card
 refused with `aliRAMHint`, read from `alibaba_usage.go` itself, says the
 same grants in the reader's language with the raw refusal in its tooltip.
-Volcengine's editor has no such note. 420px with no sideways scroll; all
+@ZDegress on X: the note names the custom policy allowing
+`modelstudio:GenerateCLIAccessToken` too, and a card whose token mint was
+refused `NoPermission` (`aliNoPermission`'s words, read from the Go source)
+names that action and the custom policy in the reader's language, not the
+key or the whole list, with the policy in its tooltip. Volcengine's editor has no such note. 420px with no sideways scroll; all
 five languages, Chromium and WebKit.
 
 ```sh
 node --test internal/gui/tests/alibaba-ram-grants.test.cjs
-go test ./internal/provider -run TestAliGatewayRAMNotAuthorised
+go test ./internal/provider -run 'TestAliGatewayRAMNotAuthorised|TestAliMintNoPermission'
 ```
 
 `plugin-kernel.test.cjs` holds the window's plugin kernel (`kernel.js`) to
@@ -2980,6 +3027,17 @@ apart. Its `ALLOW` leaves the Add sheet's partner tiles and the Usage rows
 to partner-tile-top and usage-row-logo-top, which hold a logo to its
 name's own letters. `SHOW=1` prints every pair; `PAGES`, `LANGS`, `WIDTHS` and
 `BROWSER` narrow a run.
+
+`settings-name-centre.test.cjs` holds the other side of that rule
+(selenoskia on X, 11-30): a row with no icon keeps its words centred. In
+Settings a row's line rests out of sight, so its name is one line beside a
+taller control, and held at the top it sat 4.4px high (Allowances' Menu bar
+cost, Allowance display, Currency, Number units; Tracing's rows by a rule
+of their own) while rows with no line were level. It opens every tab
+Settings shows, in Chromium and WebKit, all five languages, at 1100px and
+420px, and names each row whose one-line name is more than 1px off the
+middle of its box inside its padding. `MAGPIE_ASSETS` runs it at older
+assets.
 
 ## Requests' In without the cache
 

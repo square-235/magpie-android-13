@@ -236,6 +236,7 @@ var cliForRoute = map[string]string{
 	"GET /api/usage":                       "magpie usage",
 	"GET /api/usage/quotas":                "magpie quota",
 	"GET /api/usage/quotas/history":        "magpie quota history",
+	"POST /api/usage/plugin-action":        "magpie quota action",
 	"GET /api/usage/requests.csv":          "magpie usage --csv",
 	"POST /api/usage/workbuddy-checkin":    "magpie accounts checkin",
 	"GET /api/update":                      "magpie update check",
@@ -299,8 +300,9 @@ var notYet = map[string]string{
 	"POST /api/settings/agent-telemetry":         A,  // api.go
 	"POST /api/settings/bark":                    S2, // api.go: Bark server, key and daily time
 	"POST /api/bark/test":                        S2, // api.go: a test push to Bark
-	"POST /api/settings/alert-channels":          S2, // api.go: Telegram's bot token and chat, Discord's webhook
-	"POST /api/alert-channels/test":              S2, // api.go: a test message to Telegram or Discord
+	"POST /api/settings/alert-channels":          S2, // api.go: Telegram's bot token, chat and Bot API server, Discord's webhook, Pushover's token and user key
+	"POST /api/alert-channels/test":              S2, // api.go: a test message to Telegram, Discord or Pushover
+	"POST /api/settings/update-hook":             S2, // api.go: the update webhook a container calls, and its token; MAGPIE_UPDATE_HOOK and MAGPIE_UPDATE_HOOK_TOKEN set it from a compose file
 	"POST /api/settings/allowips":                S2, // api.go
 	"POST /api/settings/bare-ids":                S2, // api.go
 	"POST /api/settings/busy-load":               S2, // api.go
@@ -399,6 +401,7 @@ var notYet = map[string]string{
 	"POST /api/gateway/pause":                    A,  // gatewaypause.go
 	"POST /api/gateway/restart":                  A,  // gateway_takeover.go
 	"POST /api/gateway/take-over":                A,  // gateway_takeover.go
+	"GET /api/groups/savings":                    U,  // group_savings.go: what each group's routing saved in 7 days, on its Routing card
 	"GET /api/importapps":                        P,  // importapps.go
 	"GET /api/importapps/discovery":              P,  // importapps.go
 	"POST /api/importapps":                       P,  // importapps.go
@@ -411,11 +414,13 @@ var notYet = map[string]string{
 	"GET /api/masking/value":                     U,  // masking.go
 	"POST /api/masking/allow":                    S2, // masking.go
 	"POST /api/masking/clear":                    U,  // masking.go
+	"POST /api/masking/import":                   S2, // masking.go
 	"POST /api/masking/preview":                  U,  // masking.go
 	"POST /api/masking/values":                   U,  // masking.go
 	"GET /api/library/bili":                      L,  // library.go
 	"GET /api/library/bili/settings":             L,  // library.go
 	"GET /api/library/icon":                      W,  // library.go
+	"GET /api/library/mcp-icon/{name}":           W,  // library.go
 	"GET /api/library/market/servers":            L,  // library.go
 	"GET /api/library/market/skills":             L,  // library.go
 	"GET /api/library/market/pi":                 L,  // library.go
@@ -428,8 +433,10 @@ var notYet = map[string]string{
 	"POST /api/library/bili":                     L,  // library.go
 	"POST /api/library/bili/install":             L,  // library.go
 	"POST /api/library/bili/settings":            L,  // library.go
+	"POST /api/library/bili/update":              L,  // library.go
 	"POST /api/library/market/about":             L,  // library.go
 	"POST /api/library/mcp-account":              L,  // library.go
+	"POST /api/library/mcp-icon":                 W,  // library.go: the picture comes from the window's file picker
 	"POST /api/library/mcp-signin":               L,  // library.go
 	"POST /api/library/mcp-signin/{id}/callback": L,  // library.go: the pasted callback URL finishes a sign-in whose loopback the browser can't reach
 	"POST /api/library/mcp-signin/{id}/cancel":   L,  // library.go
@@ -480,6 +487,7 @@ var notYet = map[string]string{
 	"POST /api/plugin-pages/options":             W,  // pluginpage.go
 	"POST /api/plugin-pages/read":                W,  // pluginpage.go
 	"GET /api/plugins/agents":                    P,  // plugins.go
+	"GET /api/plugins/changes":                   P,  // plugins.go: each version's notes (plugins#1736)
 	"GET /api/plugins/git":                       P,  // plugins.go
 	"GET /api/plugins/github":                    P,  // plugins.go
 	"GET /api/plugins/listings":                  P,  // plugins.go

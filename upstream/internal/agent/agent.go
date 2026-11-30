@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
@@ -43,6 +44,9 @@ type Option struct {
 	// WorkBuddy's x0.03), when its vendor lists them
 	Rate    float64 `json:"rate,omitempty"`
 	RateWas float64 `json:"rateWas,omitempty"`
+	// Tag is the model's own few words from its plugin (provider.Entry's),
+	// drawn beside its load badge
+	Tag string `json:"tag,omitempty"`
 	// Context is the tokens the model takes, when known; the picker marks
 	// the large ones
 	Context int `json:"context,omitempty"`
@@ -122,6 +126,15 @@ type Field struct {
 	// leave it as it is, and a profile neither keeps nor writes it. A
 	// value the user then sets in the agent itself stays theirs.
 	Own bool
+	// Setting is what a plugin's agent says of an Own field of its own
+	// (agentplug.Setting): its row's words, kind and default, which the
+	// GUI draws in the agent's Settings box; nil for any other field
+	Setting *agentplug.Setting
+	// Rewire, when set, is how a pick of the user's (the Agents page, the
+	// CLI, the TUI) changes the field, in place of Set: Codex's "applies
+	// to" moves a connected Codex from one wiring to the other, where Set
+	// alone only says which one the next connect takes.
+	Rewire func(string) error
 }
 
 // Agent is one supported coding agent.
@@ -246,6 +259,12 @@ type Agent struct {
 	// Sync takes it out (TylerBai_loveai on X). The Agents page says so,
 	// and the gateway lists it only its own models.
 	FailingOver func() bool
+	// ThroughApp names the app whose settings put the agent on magpie's
+	// gateway while it isn't connected on its own row: agy reads the
+	// Antigravity app's gateway and has no setting of its own to stay off
+	// it (agyThroughApp; KorwinTeo on X). "" when no app does. Only a row
+	// not connected reads it.
+	ThroughApp func() string
 	// EndFailover takes out what account failover wrote, for magpie
 	// quitting: left there, the agent would be pointed at a gateway that
 	// no longer answers, and retry till magpie is open again (Leon920717
