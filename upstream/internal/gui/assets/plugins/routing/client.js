@@ -46,6 +46,17 @@ magpie.plugin("routing", (ctx) => {
     // Try again filled the page with its markup anew: the groups go back in
     mount(main) { window.routingGroupsHome?.(main); },
   });
+  // The groups others shared on usemagpie.ai, a page of their own (11-30):
+  // inside the groups page's Import they went unseen, and a box there had
+  // no room to look one over. The same script draws it (galSec).
+  ctx.slots.add("page", {
+    key: "gallery",
+    title: "Group gallery",
+    loads: "providers",
+    html: `<div class="rt-galpage" id="rtGallery"></div>`,
+    mount(main) { window.routingGalleryHome?.(main); },
+    open() { return window.routingGalleryOpen?.(); },
+  });
 });
 
 // The page, drawn once app.js is set up; part is its part, given the hooks
@@ -1359,6 +1370,9 @@ function routingPage(part) {
       else if (smart(x) && x.learns && someKnown(x)) of(x, t("{who}: what it has left isn't known yet, and its answer tells, so it goes before those known.", { who: who(x) }));
       else if (smart(x) && !x.known && someKnown(x)) of(x, t("{who}: what it has left isn't known yet, so it goes after those known.", { who: who(x) }));
     }
+    // past the cap set on it, which doesn't hold the auto mode check
+    // (maoye_eth on X)
+    for (const x of r.order.filter((x) => x.pastCap)) of(x, t("{who} is past the usage cap set on it, but a cap doesn't hold Claude Code's auto mode check: the check uses the room the cap keeps.", { who: who(x) }));
     const pooled = r.order.find((x) => !x.aside && x.kind === "key");
     // held back, the provider's accounts at once taken by those before it
     // in the list (01huadalang on Discord, ZCode)
@@ -2030,6 +2044,10 @@ function routingPage(part) {
 
   const routes = new Map(); // id → the latest of each route
   let seq = 0, mine = true, loaded = false, daysAt = 0, by = null;
+  // the sessions' listing the routes here were named by (the trace's
+  // owners): sent back, so a listing that came after them sends them all
+  // again, named — the gateway never holds the trace for it (yyhhyyyyyy on X)
+  let owners = null;
   let traceTotals = { requests: 0, rerouted: 0, errors: 0 };
   let offMsg = ""; // why the trace can't be watched here, when it can't
   // the request the window was opened on (?req=), from the tray panel
@@ -6517,9 +6535,10 @@ function routingPage(part) {
         caught = true;
       }
       try {
-        const res = await fetch(`/api/gateway/trace?after=${seq}${loaded ? "&wait=1" : ""}`);
+        const res = await fetch(`/api/gateway/trace?after=${seq}${loaded ? "&wait=1" : ""}${owners === null ? "" : "&owners=" + owners}`);
         const d = await res.json();
         heard = true;
+        owners = d.owners ?? null;
         noteAccounts(d);
         noteLifted(d.lifted);
         skew = at(d.now) - Date.now();
@@ -6545,11 +6564,13 @@ function routingPage(part) {
           continue;
         }
         if (d.seq < seq) routes.clear(); // the gateway started over
+        // routes sent again (named by a listing come since) are not new
+        const was = d.seq < seq ? 0 : seq;
         seq = d.seq;
         const first = !loaded;
         const fresh = [];
         for (const r of d.routes) {
-          if (!routes.has(r.id) && !first) fresh.push(r.id);
+          if (!routes.has(r.id) && !first && r.seq > was) fresh.push(r.id);
           routes.set(r.id, whole(r));
         }
         // one heard of as under way that the gateway has let go of since
@@ -6666,6 +6687,9 @@ function routingPage(part) {
   gBack.type = "button";
   gBack.append("‹ ", el("span", "", t("Routing")));
   gBack.onclick = () => groupsBack();
+  // the mouse's Back takes it, and Forward comes back (backforward.js)
+  gBack.dataset.back = "";
+  gBack.forward = () => { const from = gFrom; return async () => { if (await window.show("groups")) openedFrom(from); }; };
   gHead.append(gBack);
   async function groupsBack() {
     const from = gFrom;
@@ -6755,7 +6779,8 @@ function routingPage(part) {
     if (to && gsec.parentElement !== to) to.append(gsec);
   };
   window.routingGroupsHome();
-  if (gHome()) byWidth(gHome(), { max520: (w) => w <= 520 });
+  if (gHome()) byWidth(gHome(), { max520: (w) => w <= 520, max720: (w) => w <= 720 });
+  const GLOBE = "M13.5 8a5.5 5.5 0 1 1-11 0a5.5 5.5 0 1 1 11 0M2.5 8h11M8 2.5c1.5 1.6 2.2 3.4 2.2 5.5S9.5 11.9 8 13.5M8 2.5C6.5 4.1 5.8 5.9 5.8 8s.7 3.9 2.2 5.5";
   const ROUTE_OPTS = [["", "Quota first"], ["order", "In order"], ["drain", "Until used up"], ["pace-drain", "Before expiry, one by one"], ["rotate", "In turn"], ["usage", "Least used first"], ["pace", "Use before expiry"], ["free", "Free first"], ["fast", "Speed first"]];
   // a group may also be routed by hand: every request to the member the
   // user picks on its card (provider.Manual, #317) — a provider's keys can't
@@ -6853,6 +6878,9 @@ function routingPage(part) {
     for (const c of r.where || []) bits.push(whereText(c));
     return bits.join(" · ");
   }
+  // a rule in a line: what it matches → the models it sends to, each
+  // named by label; the groups page's tag and the gallery say it so
+  const ruleLine = (r, label) => `${ruleText(r)} → ${r.pause ? t("pause") + " " : ""}${rUses(r).map(label).join(", ")}${r.useEffort ? " · " + t("{level} reasoning", { level: r.useEffort }) : ""}`;
   // a rule's conditions as a field, a way to compare and a value
   // (aipha2025 on X: provider.Cond), beside the rule's own fields, which
   // keep meaning what they did. The editor shows a field's first in its
@@ -7513,6 +7541,15 @@ function routingPage(part) {
       // their own, a menu by New group after
       if (!gSel) {
         if (own && tpls.length) head.push(templateButton(tpls));
+        // the groups others shared, on their own page (galSec)
+        // (a globe alone where the toolbar is tight: max720)
+        const gal = el("button", "text rt-togallery", "");
+        gal.type = "button";
+        gal.title = t("Shared by others");
+        gal.setAttribute("aria-label", gal.title);
+        gal.append(svg(GLOBE, 13, 1.5), el("span", "", t("Shared by others") + " ›"));
+        gal.onclick = () => { jumpFrom("gallery"); window.show("gallery"); };
+        head.push(gal);
         const imp = el("button", "text rt-gimportbtn", t("Import"));
         imp.type = "button";
         imp.title = t("Add a routing group someone shared from their magpie");
@@ -7782,11 +7819,12 @@ function routingPage(part) {
   }
   // openImport: Import's box, empty, or the preview of a group shared on
   // usemagpie.ai (from: { source, into }: a magpie://group link, a card
-  // of the gallery, or a newer version of a group imported from it)
+  // of the gallery, or a newer version of a group imported from it). From
+  // the gallery (from.gallery), the preview's Back goes back to it
   async function openImport(from) {
     if (groupDirty() && !(await confirmDiscard())) return;
     gEdit = null; gSel = null;
-    gImport = {};
+    gImport = from?.gallery ? { gallery: true } : {};
     gImportText.value = "";
     renderGroups();
     if (from) return previewImport({ source: from.source, into: from.into });
@@ -7824,7 +7862,7 @@ function routingPage(part) {
     try {
       const p = await api("groups/preview", body);
       if (gImport === null) return; // closed meanwhile
-      gImport = { pv: p, at: { ...at, source: p.source?.id || at.source, use: body.use } };
+      gImport = { pv: p, at: { ...at, source: p.source?.id || at.source, use: body.use }, gallery: was?.gallery };
     } catch (e) {
       if (gImport === null) return;
       gImport = { ...(was || {}), busy: false };
@@ -7866,12 +7904,8 @@ function routingPage(part) {
         previewImport({ text });
       });
       go.disabled = !!gImport.busy;
-      // the gallery steps aside while something is pasted
-      const gal = galleryBox();
-      gal.hidden = !!gImportText.value.trim();
-      gImportText.oninput = () => { gal.hidden = !!gImportText.value.trim(); };
       acts.append(go, button("Cancel", "", closeImport));
-      parts.push(el("div", "rt-gtpl-head", t("A routing group someone shared: its models, routing and rules come with it, never a key")), gImportText, acts, gal);
+      parts.push(el("div", "rt-gtpl-head", t("A routing group someone shared: its models, routing and rules come with it, never a key")), gImportText, acts);
     }
     replaceKeeping(box, parts);
     return box;
@@ -7922,7 +7956,11 @@ function routingPage(part) {
     };
     const back = el("button", "text", t("Back"));
     back.type = "button";
-    back.onclick = () => { gImport = {}; renderGroups(); };
+    back.onclick = () => {
+      if (!gImport.gallery) { gImport = {}; renderGroups(); return; }
+      closeImport();
+      window.show("gallery");
+    };
     const no = el("button", "text", t("Cancel"));
     no.type = "button";
     no.onclick = closeImport;
@@ -7961,62 +7999,123 @@ function routingPage(part) {
     row.append(b);
     return row;
   }
-  // galleryBox: the groups others shared on usemagpie.ai, the most used or
-  // the newest, searched; a card's click previews it, ♥ likes it
-  let gComm = null;
-  function galleryBox() {
-    gComm ||= { sort: "top", q: "", page: 0, list: null, more: false };
-    const box = el("div", "rt-ggal");
-    const hd = el("div", "rt-ggal-hd");
-    const q = el("input", "sess-filter rt-ggal-q");
-    q.type = "search";
-    q.placeholder = t("Search shared groups");
-    q.setAttribute("aria-label", q.placeholder);
-    q.value = gComm.q;
-    let timer = 0;
-    q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => { gComm.q = q.value.trim(); askGallery(0); }, 300); };
-    hd.append(el("b", "", t("Shared by others")), el("span", "grow"), q, segs([["top", t("Most used")], ["new", t("Newest")]], gComm.sort, (s) => { gComm.sort = s; askGallery(0); }));
-    box.append(hd);
-    const cards = el("div", "rt-ggal-cards");
-    if (gComm.err) cards.append(el("div", "note rt-ggal-none", t("Couldn't reach usemagpie.ai: {error}", { error: gComm.err })));
-    else if (!gComm.list) { cards.append(el("div", "note rt-ggal-none", t("Loading…"))); if (!gComm.busy) askGallery(0); }
-    else if (!gComm.list.length) cards.append(el("div", "note rt-ggal-none", t(gComm.q ? "No shared group matches" : "No group is shared yet")));
-    else for (const c of gComm.list) cards.append(galleryCard(c));
-    box.append(cards);
-    if (gComm.more) {
-      const more = el("button", "text rt-ggal-more", t("More"));
-      more.type = "button";
-      more.disabled = !!gComm.busy;
-      more.onclick = () => askGallery(gComm.page + 1);
-      box.append(more);
-    }
-    return box;
-  }
+  // ---------- the gallery page ----------
+  // The groups others shared on usemagpie.ai (groupshare.List), on a page
+  // of their own: searched, the most used or the newest first, a card each.
+  // A card opens the group: what it is, and each of its models as it would
+  // be here (provider.PlanImport, saving nothing); Import takes it to the
+  // groups page's preview, where it is added.
+  const galSec = el("div", "rt-gal");
+  const galHead = el("div", "row-head rt-gal-head"), galBody = el("div", "rt-gal-body");
+  galSec.append(galHead, galBody);
+  const gComm = { sort: "top", q: "", page: 0, list: null, more: false, busy: null, err: "", at: 0 };
+  let galShown = null, galPlan = null, galRules = null, galTop = 0; // the group opened, its plan and rules, where the list was
+  const galView = () => $("#view-gallery");
+  const galQ = el("input", "sess-filter rt-gal-q");
+  galQ.type = "search";
+  galQ.placeholder = t("Search shared groups");
+  galQ.setAttribute("aria-label", galQ.placeholder);
+  let galTimer = 0;
+  galQ.oninput = () => { clearTimeout(galTimer); galTimer = setTimeout(() => { gComm.q = galQ.value.trim(); askGallery(0); }, 300); };
+  const galSort = () => segs([["top", t("Most used")], ["new", t("Newest")]], gComm.sort, (s) => { gComm.sort = s; askGallery(0); });
+  window.routingGalleryHome = (main) => {
+    const to = main?.querySelector("#rtGallery") || $("#rtGallery");
+    if (to && galSec.parentElement !== to) to.append(galSec);
+  };
+  window.routingGalleryHome();
+  if ($("#rtGallery")) byWidth($("#rtGallery"), { max520: (w) => w <= 520 });
+  // opened: the list read again when it is a minute old, kept on the page
+  // meanwhile; a group still open stays open
+  window.routingGalleryOpen = () => {
+    renderGallery();
+    if (!gComm.busy && (!gComm.list || Date.now() - gComm.at > 60e3)) return askGallery(0);
+  };
   async function askGallery(page) {
     const ask = { sort: gComm.sort, q: gComm.q, page };
     gComm.busy = ask;
+    renderGallery();
     try {
       const r = await api("groups/community", ask);
       if (gComm.busy !== ask) return; // a newer search went out
-      gComm.list = page ? [...(gComm.list || []), ...(r.groups || [])] : r.groups || [];
+      // a later page read at another time can repeat a group the
+      // ones before moved down: shown once
+      const had = new Set(page ? (gComm.list || []).map((c) => c.id) : []);
+      gComm.list = [...(page ? gComm.list || [] : []), ...(r.groups || []).filter((c) => !had.has(c.id))];
       gComm.more = !!r.more;
       gComm.page = page;
       gComm.err = "";
+      gComm.at = Date.now();
     } catch (e) {
       if (gComm.busy !== ask) return;
       gComm.err = e.message;
     }
     gComm.busy = null;
-    if (gImport && !gImport.pv && !gImport.res) renderGroups();
+    renderGallery();
   }
-  function galleryCard(c) {
-    const card = el("div", "rt-ggal-card" + (c.here ? "" : " none"));
-    card.dataset.id = c.id;
-    card.tabIndex = 0;
-    card.setAttribute("role", "button");
-    const hd = el("div", "hd");
-    hd.append(el("b", "", c.title));
-    const like = el("button", "rt-ggal-like" + (c.liked ? " on" : ""));
+  // the next page (ApocalypseYun on X: "More", 多 in Chinese, read as
+  // nothing to press): asked for when its button is pressed or scrolled
+  // near; after a failed one, only a press asks again
+  const galCards = el("div", "rt-gal-cards"), galCardOf = new WeakMap();
+  const galMore = el("button", "text rt-gal-more");
+  galMore.type = "button";
+  galMore.dataset.unrolls = ""; // it goes down with the groups it brings in
+  const nextPage = () => { if (!gComm.busy && gComm.more && gComm.list) askGallery(gComm.page + 1); };
+  galMore.onclick = nextPage;
+  // made once the page is there, its scrolling the root the margin is in
+  let galNear = null;
+  const nearOf = () => {
+    const root = galView();
+    if (!root || typeof IntersectionObserver !== "function") return null;
+    if (galNear?.root !== root) {
+      galNear?.disconnect();
+      galNear = new IntersectionObserver((seen) => {
+        if (seen.some((e) => e.isIntersecting) && !gComm.err && !galShown) nextPage();
+      }, { root, rootMargin: "0px 0px 120px 0px" });
+    }
+    return galNear;
+  };
+  function renderGallery() {
+    galSec.classList.toggle("open", !!galShown);
+    if (galShown) return replaceKeeping(galBody, galDetail(galShown));
+    // the search first, as the groups page's filter; the page's title names it
+    if (!galHead.firstChild) galHead.append(galQ, el("span", "grow"));
+    galHead.querySelector(".segs")?.remove();
+    galHead.append(galSort());
+    const parts = [];
+    const none = (s) => el("div", "note rt-gal-none", s);
+    if (gComm.err && !gComm.list) parts.push(none(t("Couldn't reach usemagpie.ai: {error}", { error: gComm.err })));
+    else if (!gComm.list) parts.push(none(t("Loading…")));
+    else if (!gComm.list.length) parts.push(none(t(gComm.q ? "No shared group matches" : "No group is shared yet")));
+    else {
+      // each card drawn once and kept, so a page coming in adds below the
+      // ones read and the reader stays where they are
+      replaceKeeping(galCards, gComm.list.map((c) => {
+        if (!galCardOf.has(c)) galCardOf.set(c, galleryCard(c));
+        return galCardOf.get(c);
+      }));
+      parts.push(galCards);
+    }
+    const later = !!gComm.busy?.page;
+    if (gComm.list?.length && gComm.more) {
+      if (gComm.err && !later) parts.push(none(t("Couldn't reach usemagpie.ai: {error}", { error: gComm.err })));
+      galMore.textContent = later ? t("Loading…") : t("Load more");
+      galMore.classList.toggle("busy", later);
+      galMore.setAttribute("aria-disabled", String(!!gComm.busy));
+      parts.push(galMore);
+    }
+    galBody.classList.toggle("busy", !!gComm.busy && !later && !!gComm.list);
+    replaceKeeping(galBody, parts);
+    // watched again on each draw, so a button still in view once a page
+    // is in asks for the next
+    const near = nearOf();
+    if (near) {
+      near.disconnect();
+      if (galMore.isConnected && !gComm.busy) near.observe(galMore);
+    }
+  }
+  // likeButton: ♥ and how many like it; a click likes or unlikes it
+  function likeButton(c) {
+    const like = el("button", "rt-gal-like" + (c.liked ? " on" : ""));
     like.type = "button";
     like.setAttribute("aria-pressed", String(!!c.liked));
     like.setAttribute("aria-label", t("Like"));
@@ -8034,23 +8133,133 @@ function routingPage(part) {
       } catch (err) { status(err.message, "err"); }
       like.disabled = false;
     };
-    hd.append(like);
-    card.append(hd);
-    if (c.description) card.append(el("div", "about", c.description));
+    return like;
+  }
+  // a member as the group shared it: its model, the provider's id quiet
+  const sharedModel = (m) => m.split("/").slice(1).join("/") || m;
+  // galFacts: who shared it and how many use it, one quiet line
+  function galFacts(c) {
+    const line = el("div", "rt-gal-facts");
     const n = c.members?.length || 0;
-    card.append(el("div", "mem", (c.members || []).map((m) => m.split("/").slice(1).join("/") || m).join(memberJoin(c))));
-    const foot = el("div", "foot note");
-    foot.append(el("span", "", t("{here} of {n} models in your magpie", { here: c.here || 0, n })));
-    if (c.uses) foot.append(el("span", "", t(c.uses === 1 ? "used by 1" : "used by {n}", { n: c.uses })));
-    if (c.author) foot.append(el("span", "", t("by {name}", { name: c.author })));
-    if (c.mine) foot.append(el("span", "tag", t("Yours")));
-    else if (c.imported) foot.append(el("span", "tag", t("Imported")));
-    card.append(foot);
-    const open = () => previewImport({ source: c.id, into: c.imported || "" });
-    card.onclick = open;
-    card.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
+    const here = el("span", "here" + (c.here ? c.here === n ? " all" : " some" : ""));
+    here.append(el("i", "dot"), t("{here} of {n} models in your magpie", { here: c.here || 0, n }));
+    line.append(here);
+    if (c.uses) line.append(el("span", "", t(c.uses === 1 ? "used by 1" : "used by {n}", { n: c.uses })));
+    if (c.mine) line.append(el("span", "tag", t("Yours")));
+    else if (c.imported) line.append(el("span", "tag", t("Imported")));
+    return line;
+  }
+  function galleryCard(c) {
+    const card = el("div", "rt-gal-card" + (c.here ? "" : " none"));
+    card.dataset.id = c.id;
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    const hd = el("div", "hd");
+    hd.append(el("b", "", c.title), likeButton(c));
+    card.append(hd);
+    if (c.author) card.append(el("div", "by", t("by {name}", { name: c.author })));
+    if (c.description) card.append(el("div", "about", c.description));
+    card.append(el("div", "mem", (c.members || []).map(sharedModel).join(memberJoin(c))));
+    card.append(galFacts(c));
+    card.onclick = () => openShared(c);
+    card.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openShared(c); } };
     return card;
   }
+  // openShared: a group's own view on the page, its plan asked for; the
+  // list's place kept for Back
+  async function openShared(c) {
+    galTop = galView()?.scrollTop || 0;
+    galShown = c;
+    galPlan = null;
+    galRules = null;
+    renderGallery();
+    if (galView()) galView().scrollTop = 0;
+    galSec.querySelector(".rt-gal-back")?.focus({ preventScroll: true });
+    try {
+      const p = await api("groups/preview", { source: c.id, into: c.imported || "", use: {} });
+      if (galShown === c) { galPlan = p.plan; galRules = p.shared?.group?.rules || null; renderGallery(); }
+    } catch (e) {
+      if (galShown === c) { galPlan = { err: e.message }; renderGallery(); }
+    }
+  }
+  function closeShared() {
+    const id = galShown?.id;
+    galShown = null;
+    renderGallery();
+    if (galView()) galView().scrollTop = galTop;
+    galBody.querySelector(`.rt-gal-card[data-id="${CSS.escape(id || "")}"]`)?.focus({ preventScroll: true });
+  }
+  function galDetail(c) {
+    const back = el("button", "text rt-gal-back");
+    back.type = "button";
+    back.append("‹ ", el("span", "", t("Group gallery")));
+    back.onclick = closeShared;
+    // the mouse's Back takes it, and Forward opens it again (backforward.js)
+    back.dataset.back = "";
+    back.forward = () => () => openShared(c);
+    const top = el("div", "rt-gal-dhead");
+    top.append(back);
+    const card = el("div", "list rt-gal-detail");
+    const hd = el("div", "hd");
+    hd.append(el("h2", "", c.title), likeButton(c));
+    card.append(hd);
+    const who = [];
+    if (c.author) who.push(t("by {name}", { name: c.author }));
+    if (c.updated) who.push(t("Updated {when}", { when: ago(c.updated) }));
+    if (who.length) card.append(el("div", "by", who.join(" · ")));
+    if (c.description) card.append(el("div", "about", c.description));
+    card.append(galFacts(c));
+    // how it routes, and its rules, which aren't brought along
+    const how = el("dl", "rt-gal-how");
+    const route = GROUP_ROUTE_OPTS.find(([id]) => id === (c.routing || ""));
+    how.append(el("dt", "", t("Routing")), el("dd", "", t(route ? route[1] : c.routing)));
+    // its rules, each as the groups page words it, once the group is read
+    // (ApocalypseYun on X: seen only on its page before); its count until then
+    if (galRules?.length) {
+      const ol = el("ol", "rt-gal-rules");
+      for (const r of galRules) ol.append(el("li", "", ruleLine(r, sharedModel)));
+      how.append(el("dt", "", t("Rules")), el("dd", "", ol));
+    } else if (c.rules) how.append(el("dt", "", t("Rules")), el("dd", "", t(c.rules === 1 ? "1 rule" : "{n} rules", { n: c.rules })));
+    card.append(how);
+    // its models, each as it would be here once the plan is in
+    const list = el("div", "rt-gimp-list rt-gal-models");
+    const plan = galPlan?.members ? galPlan : null;
+    for (const m of plan ? plan.members : (c.members || []).map((shared) => ({ shared, wait: true }))) {
+      const row = el("div", "rt-gimp-m" + (m.wait ? " wait" : m.here ? "" : " out"));
+      row.append(el("i", "dot"), el("code", "from", m.shared));
+      if (!m.wait) row.append(el("span", "to-arrow", "→"), el("span", "to" + (m.here ? "" : " none"), m.here ? memberLabel(planGroup, m.here) : t("Not in your magpie")));
+      list.append(row);
+    }
+    card.append(el("div", "rt-gal-sub", t("Models")), list);
+    if (galPlan?.err) card.append(el("div", "note", t(galPlan.err)));
+    const acts = el("div", "acts");
+    const go = el("button", "text primary rt-gal-import", t("Import"));
+    go.type = "button";
+    go.disabled = !!plan?.empty;
+    go.onclick = async () => {
+      jumpFrom("groups");
+      if (await window.show("groups")) openImport({ source: c.id, into: c.imported || "", gallery: true });
+    };
+    acts.append(go);
+    if (c.url) {
+      const page = el("a", "text rt-gal-page", t("Its page"));
+      page.href = c.url;
+      page.onclick = (e) => { e.preventDefault(); api("open", { url: c.url }).catch(() => {}); };
+      acts.append(page);
+    }
+    card.append(acts);
+    if (plan?.empty) card.append(el("div", "rt-gimport-missing", t("None of its models is in your magpie: add a provider that serves one first")));
+    return [top, card];
+  }
+  // Escape on an open group goes back to the list
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !galShown || galView()?.hidden || e.defaultPrevented) return;
+    if (!$("#modal").hidden || agentMenu) return;
+    e.preventDefault();
+    closeShared();
+  });
+  // the window opened on it: shown before this script ran
+  if (galView() && !galView().hidden) window.routingGalleryOpen();
   // askUpdates: once a page load, which groups imported from usemagpie.ai
   // have a newer version there (groupshare.Updates, kept an hour)
   let gUpdates = null, gUpdatesAsked = false;
@@ -8490,7 +8699,7 @@ function routingPage(part) {
     if (g.firstToken > 0 && !manual) tags.append(el("span", "tag", t("Next after {n} without a first token", { n: took(g.firstToken * 1000) })));
     if (g.rules?.length) {
       const r = el("span", "tag" + (manual ? " idle" : ""), t(g.rules.length === 1 ? "1 rule" : "{n} rules", { n: g.rules.length }));
-      r.title = (manual ? t("The rules wait while you pick the model by hand.") + "\n" : "") + g.rules.map((x, i) => `${i + 1}. ${ruleText(x)} → ${x.pause ? t("pause") + " " : ""}${rUses(x).map((u) => memberLabel(g, u)).join(", ")}${x.useEffort ? " · " + t("{level} reasoning", { level: x.useEffort }) : ""}`).join("\n");
+      r.title = (manual ? t("The rules wait while you pick the model by hand.") + "\n" : "") + g.rules.map((x, i) => `${i + 1}. ${ruleLine(x, (u) => memberLabel(g, u))}`).join("\n");
       tags.append(r);
     }
     const offs = manual ? [] : offIn(g);
@@ -10143,6 +10352,40 @@ function routingPage(part) {
         // next when it fails or rests, then the later rules' and the
         // group's others. A pause names one.
         const ub = el("span", "rt-line rt-uses");
+        // moveUse puts the rule's model at `from` at `to`: the order it
+        // saves is the order they are tried in. From the keyboard, the
+        // keyboard stays on the moved chip.
+        const moveUse = (from, to, keep) => {
+          const next = rUses(r);
+          if (to < 0 || to >= next.length || to === from) return;
+          next.splice(to, 0, next.splice(from, 1)[0]);
+          setUses(r, next);
+          drawUse();
+          warn();
+          if (keep) ub.querySelectorAll(".rt-model")[to]?.focus({ preventScroll: true });
+        };
+        // where each chip stands in an order (dragCards' layout): flowed
+        // from the line's start at its own width, wrapped where the line
+        // ends, as the line lays them out
+        const flowUses = (rects) => {
+          const box = ub.getBoundingClientRect(), cs = getComputedStyle(ub);
+          const gx = parseFloat(cs.columnGap) || 0, gy = parseFloat(cs.rowGap) || 0;
+          const x0 = box.left + ub.clientLeft + (parseFloat(cs.paddingLeft) || 0);
+          const x1 = box.left + ub.clientLeft + ub.clientWidth - (parseFloat(cs.paddingRight) || 0);
+          const y0 = Math.min(...rects.map((q) => q.top));
+          return (order) => {
+            const at = [];
+            let x = x0, y = y0, h = 0;
+            for (const i of order) {
+              const q = rects[i];
+              if (x > x0 && x + q.width > x1 + .5) { x = x0; y += h + gy; h = 0; }
+              at[i] = { left: x, top: y };
+              x += q.width + gx;
+              h = Math.max(h, q.height);
+            }
+            return at;
+          };
+        };
         const drawUse = () => {
           const uses = rUses(r);
           ub.replaceChildren();
@@ -10151,11 +10394,33 @@ function routingPage(part) {
             b.type = "button";
             const note = memberNote(u);
             b.append(memberIcon(u), el("span", "", note ? `${memberName(u)} · ${note}` : u));
-            // another of the group's in its place, none the rule names twice
-            b.onclick = (ev) => pickFrom("member", b, ev, d.members.filter((id) => id === u || !uses.includes(id)).map((id) => { const s = subOf(id); return { value: id, label: memberName(id), note: memberNote(id), icon: s ? undefined : modelOf(id)?.icon, icons: s ? groupIcons(s) : undefined }; }),
-              (v) => { const next = rUses(r); next[k] = v; setUses(r, next); drawUse(); warn(); }, u);
+            // another of the group's in its place, none the rule names
+            // twice; a drag let go is not a pick
+            b.onclick = (ev) => {
+              if (b.dataset.dragged) { delete b.dataset.dragged; return; }
+              pickFrom("member", b, ev, d.members.filter((id) => id === u || !uses.includes(id)).map((id) => { const s = subOf(id); return { value: id, label: memberName(id), note: memberNote(id), icon: s ? undefined : modelOf(id)?.icon, icons: s ? groupIcons(s) : undefined }; }),
+                (v) => { const next = rUses(r); next[k] = v; setUses(r, next); drawUse(); warn(); }, u);
+            };
             if (uses.length < 2) { ub.append(b); return; }
-            const w = el("span", "rt-c");
+            const w = el("span", "rt-c rt-ud");
+            // a rule's models are put in order by dragging a chip, or by
+            // Alt+arrows from the keyboard (imwritingbugs on X: reordered
+            // only by removing them and adding them again), as its rules
+            // are by their numbers; the grip shows on hover
+            b.title = t("Drag to reorder · Alt+arrow keys to move");
+            b.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight Alt+ArrowUp Alt+ArrowDown");
+            b.onkeydown = (e) => {
+              const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
+              if (!e.altKey || !step) return;
+              e.preventDefault();
+              e.stopPropagation();
+              moveUse(k, k + step, true);
+            };
+            b.onpointerdown = (e) => {
+              if (groupArranging) return;
+              const chips = [...ub.children].filter((c) => c.classList.contains("rt-ud"));
+              groupArranging = dragCards(e, b, w, ub, chips, (to) => moveUse(k, to), arranged, flowUses);
+            };
             const x = el("button", "rt-cx");
             x.type = "button";
             x.title = t("Remove {name} from this rule", { name: memberName(u) });

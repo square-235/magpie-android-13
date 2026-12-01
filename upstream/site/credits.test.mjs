@@ -2,7 +2,8 @@
 // one from yetone/magpie's own history, word for word.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards } from "./credits.mjs";
+import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards, deck } from "./credits.mjs";
+import { titleOf } from "./cards.js";
 import { authors, excluded, same, xAccounts, profiles, aliases, toLookUp, honoured, discordJoins, xOfLink, discordOfLink } from "./credits-cli.mjs";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -820,6 +821,34 @@ test("each card is numbered by the person's first credited release, and lists ev
   assert.equal(by.early.role, "builder");
 });
 
+test("the deck: every card in numbered order, with what its two sides draw and no more", () => {
+  const people = [
+    { name: "Late", github: "Late", releases: [{ v: "0.1.3", what: ["c1", "c2", "c3", "c4", "c5", "c6"] }] },
+    { name: "early", x: "early_x", xpic: "1/a_normal.jpg", releases: [{ v: "0.1.2", what: ["codex: b"] }] },
+    { name: "Bee", releases: [{ v: "0.1.3", what: ["d"] }] },
+  ];
+  const all = cards(people, { "0.1.2": 2000, "0.1.3": 3000 }, {});
+  const got = deck(all);
+  assert.deepEqual(got.map((c) => c.no), [1, 2, 3]);
+  const by = Object.fromEntries(got.map((c) => [c.name, c]));
+  // four lines are what a back shows; count says how many there are
+  assert.equal(by.Late.lines.length, 4);
+  assert.equal(by.Late.count, 6);
+  assert.equal(by.Bee.count, undefined);
+  assert.deepEqual(Object.keys(by.Late.lines[0]).sort(), ["t", "v"]);
+  // a picture the size a card in the hand shows, from where the card has it
+  assert.equal(by.Late.pic, "https://avatars.githubusercontent.com/Late?s=160");
+  assert.match(by.early.pic, /^https:\/\/pbs\.twimg\.com\/profile_images\/1\/a_bigger\.jpg$/);
+  assert.equal(by.Bee.pic, undefined);
+  assert.equal(by.early.x, "early_x");
+  assert.equal(by.Late.github, "Late");
+  // the title in each language the site has, as the card page says it
+  const card = all.find((c) => c.name === "early");
+  assert.deepEqual(by.early.t, ["en", "zh", "ja"].map((l) => titleOf(card, l)));
+  // nothing the deck doesn't draw: no role, focus, of or link fields
+  for (const c of got) for (const k of Object.keys(c)) assert.ok(["id", "name", "no", "n", "github", "x", "pic", "since", "lines", "count", "t"].includes(k), k);
+});
+
 test("role: the part of magpie most of a person's lines are about", () => {
   const L = (...t) => t.map((t) => ({ t }));
   assert.deepEqual(role(L("gateway: a", "gateway: b", "gui: c")), { role: "gateway" });
@@ -836,6 +865,34 @@ test("role: the part of magpie most of a person's lines are about", () => {
   // spread over four parts or more, none near half: a polymath, at five lines or more
   assert.deepEqual(role(L("gateway: a", "gui: b", "usage: c", "routing: d", "library: e")), { role: "polymath" });
   assert.deepEqual(role(L("gateway: a", "gui: b", "usage: c", "routing: d")), { role: "routing" });
+});
+
+test("role: a part's lines about how its page is laid out are interface work (gandli on X)", () => {
+  const L = (...t) => t.map((t) => ({ t }));
+  // gandli's card, line for line: three "plugins:" lines about the Plugins
+  // page's buttons, rows and phone layout made them a Plugin Tailor
+  const gandli = L(
+    "plugins: every drawn button on the page is the plugin pill",
+    "plugins: a narrow row puts its buttons under its words, never a one-character column",
+    "library: Magpie Settings, an MCP server that reads how magpie is set up and changes an agent's model or a model setting",
+    "plugins: Install stays beside its field in Discover's install box on a phone",
+    "gui: an alert's number field stands as tall as the Off/On beside it, in magpie web too",
+    "alerts: Telegram and Discord beside Bark, each alert to every one set",
+    "library: a skill change reads each agent's folder once, not once a skill",
+    "gui: the Skills tab draws the rows about the view before its first frame",
+    "gui: on a phone, the Library's and Settings' many tabs are one menu at the top, not a second bar",
+  );
+  assert.deepEqual(role(gandli), { role: "interface" });
+  for (const l of [gandli[0], gandli[1], gandli[3]]) assert.deepEqual(role([l]), { role: "interface" }, l.t);
+  // a part's own words, or words a request log, an image model or a quota
+  // use too, keep the line its part's
+  assert.deepEqual(role(L("plugins: a plugin's button opens its npm page")), { role: "plugins" });
+  assert.deepEqual(role(L("usage: a request's row says what went up to the vendor")), { role: "usage" });
+  assert.deepEqual(role(L("gateway: Z-Image draws on DashScope's native image API")), { role: "gateway" });
+  assert.deepEqual(role(L("provider: levels kept of a model's own narrow only what is offered again")), { role: "providers" });
+  assert.deepEqual(role(L("provider: Qoder's mover min is 0.2.50, which names a phone account by its phone")), { role: "providers" });
+  // for agents and providers, the product comes from the lines that stay
+  assert.deepEqual(role(L("codex: a", "codex: b", "codex: a narrow window keeps its buttons in sight")), { role: "agents", focus: "Codex" });
 });
 
 // a git repository shaped like magpie-community/plugins, each commit at a

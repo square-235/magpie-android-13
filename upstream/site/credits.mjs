@@ -730,8 +730,10 @@ export function wall(commits, opts = {}) {
 // What a person's card calls them (cards.js names it, playfully, in each
 // language): the part of magpie most of their lines are about, and for
 // agents and providers the one product most of those were for, when one is. A line's own prefix
-// ("gateway: …") decides it; a line without one is read for its words, a
-// tie shared. Someone whose work spreads over four parts or more, none of
+// ("gateway: …") decides it, unless its words are more about how a page is
+// laid out (LAYOUT) than about that part: "plugins: a narrow row puts its
+// buttons under its words" is interface work. A line without a prefix is
+// read for its words, a tie shared. Someone whose work spreads over four parts or more, none of
 // them close to half, at five lines or more, is a polymath; nothing read
 // at all, a builder.
 export const ROLES = [
@@ -749,6 +751,10 @@ export const ROLES = [
   ["quality", /^(tests?|testenv|provider tests|lessons|perf|ci)\b/, /\b(tests?|flaky|race|faster|slow|leak|crash|panic)\b/g],
   ["docs", /^(docs|contributors|site|readme|github)\b/, /\b(docs|readme|documentation|translation|templates?)\b/g],
 ];
+// words that only say how a page is laid out or drawn: not "row", "draws",
+// "window" or "page", which a request log, an image model, a quota or a
+// docs page use as often
+const LAYOUT = /\b(buttons?|columns?|narrow (?:\w+ )?(?:windows?|rows?|lists?|screens?|widths?|views?)|on (?:a |the |your )?phones?|sidebar|tooltips?|scroll\w*|drag\w*|pills?|fonts?|margins?|padding|align\w*|animat\w*)\b/g;
 const PRODUCTS = { codex: "Codex", codexcat: "Codex", claude: "Claude", claudetui: "Claude", "claude-desktop": "Claude", "claude bridge": "Claude", hermes: "Hermes", goose: "Goose", crush: "Crush", gemini: "Gemini", opencode: "OpenCode", copilot: "Copilot", antigravity: "Antigravity", kimi: "Kimi", zhipu: "Zhipu", minimax: "MiniMax" };
 export function role(lines) {
   const score = new Map(), add = (k, n) => score.set(k, (score.get(k) || 0) + n);
@@ -758,6 +764,8 @@ export function role(lines) {
     const m = /^([a-z][\w .+/-]{0,24}):\s/.exec(t);
     const own = m && ROLES.find(([, p]) => p.test(m[1]));
     if (own) {
+      const body = t.slice(m[0].length), n = (w) => (body.match(w) || []).length;
+      if (own[0] !== "interface" && n(LAYOUT) > n(own[2])) { add("interface", 1); continue; }
       add(own[0], 1);
       const p = PRODUCTS[m[1].trim()];
       if (p && (own[0] === "agents" || own[0] === "providers")) made.set(`${own[0]}/${p}`, (made.get(`${own[0]}/${p}`) || 0) + 1);
@@ -815,6 +823,25 @@ export function cards(people, times, plugins = {}) {
     out.lines = (p.releases || []).flatMap((r) => { const k = mark(r.v, plugins); return r.what.map((t) => ({ v: k.text, href: k.href, t })); });
     Object.assign(out, role(out.lines));
     return out;
+  });
+}
+
+// The deck (/cards, public/deck.js): every card, numbered order, with no
+// more than its two sides draw: the first four lines of its back and how
+// many it has in all (count), its title in each language the site has
+// (t: en, zh, ja), and its picture at the size a card in the hand shows.
+export const DECK_LANGS = ["en", "zh", "ja"];
+export function deck(list) {
+  return list.slice().sort((a, b) => a.no - b.no).map((c) => {
+    const o = { id: c.id, name: c.name, no: c.no, n: c.n };
+    if (c.github) o.github = c.github;
+    else if (c.x) o.x = c.x;
+    if (c.pic) o.pic = c.pic.replace(/\?s=\d+$/, "?s=160").replace(/_400x400(?=\.\w+$|$)/, "_bigger");
+    if (c.since) o.since = c.since;
+    o.lines = c.lines.slice(0, 4).map((l) => ({ v: l.v, t: l.t }));
+    if (c.lines.length > 4) o.count = c.lines.length;
+    o.t = DECK_LANGS.map((l) => titleOf(c, l));
+    return o;
   });
 }
 
