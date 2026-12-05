@@ -165,7 +165,18 @@ function periodHours(p) {
   const n = m ? +m[1] : 0;
   return n >= 1 && n <= HOURS_MAX ? n : 0;
 }
-const keptPeriod = (id) => PERIODS.some(([p]) => p === id) || periodHours(id) > 0;
+const keptPeriod = (id) => PERIODS.some(([p]) => p === id) || periodHours(id) > 0 || usagePins.includes(id);
+// The Custom menu's spans, each of which can be shown as a tab beside the
+// presets (iXerol on X), kept on this device. A span's days are counted
+// each time it is read: a tab of This month is the month it is then, not
+// the one it was pinned in. periodPin is the span the period is, while
+// period is still the days it was read as (periodPinned); a period set
+// any other way (a route from Routing, the tray's link) leaves it.
+const PIN_TAB = "M6 2.5h4M7 2.5v4.2L5 9.5h6L9 6.7V2.5M8 9.5v4";
+const QUICKS = [["yesterday", "Yesterday"], ["month", "This month"], ["lastmonth", "Last month"], ["90d", "90 days"]];
+let usagePins = [], periodPin = "", periodPinned = "";
+try { const v = JSON.parse(localStorage.getItem("magpie.usagePins") || "[]"); usagePins = QUICKS.map(([id]) => id).filter((id) => v.includes(id)); } catch {}
+const pinOn = () => !!periodPin && period === periodPinned;
 const hoursName = (n) => (n === 1 ? t("Last hour") : t("Last {n} hours", { n }));
 try { const v = localStorage.getItem("magpie.usagePeriod"); if (keptPeriod(v)) period = v; } catch {}
 
@@ -185,6 +196,7 @@ const usageZoneQ = () => (usageZone() ? "&tz=" + encodeURIComponent(usageZone())
 // period and tab the page is on, whether a pick or the timer asked for it.
 let usageRead = 0;
 async function loadUsage(asked, range) {
+  pinNow();
   renderUsageTab();
   renderUsageEvery(); // the refresh's tooltip says what it reads on this tab
   // only the Overview shows the allowances: the page opened on another
@@ -206,7 +218,7 @@ async function loadUsage(asked, range) {
   // each provider's own periods
   if (!asked && !(range && quotas)) loadQuotas();
   const p = period, k = usageKey(), read = ++usageRead;
-  const next = await api("usage?period=" + encodeURIComponent(p) + usageZoneQ());
+  const next = await readOnce("usage?period=" + encodeURIComponent(p) + usageZoneQ());
   if (read !== usageRead || view !== "usage" || usageTab !== "usage" || period !== p) return;
   usage = next; usageFor = k;
   renderUsage();
@@ -239,15 +251,20 @@ function quotaReading(p) {
 function renderPeriod(loading) {
   const seg = $("#period");
   seg.replaceChildren();
-  for (const [id, name] of PERIODS) {
-    const b = el("button", "opt" + (id === period ? " on" : ""), t(name));
+  // the spans shown as tabs go before All; a right-click on the strip
+  // picks them, as the Custom menu's pin does
+  const on = pinOn() ? periodPin : period;
+  for (const [id, name] of [...PERIODS.slice(0, -1), ...QUICKS.filter(([id]) => usagePins.includes(id)), PERIODS.at(-1)]) {
+    const b = el("button", "opt" + (id === on ? " on" : ""), t(name));
     b.disabled = !!loading;
+    if (quickSpan(id)) b.title = rangeName(quickSpan(id));
     b.onclick = () => { for (const x of seg.querySelectorAll(".opt")) x.classList.toggle("on", x === b); slide(seg, "period"); pickPeriod(id); };
     seg.append(b);
   }
+  seg.oncontextmenu = (e) => { e.preventDefault(); openPins(e.target.closest(".opt") || seg); };
   // days of the reader's own (#1492): the last opt names them once picked,
   // and opens the range menu to pick them, or others
-  const range = periodDays(period);
+  const days = periodDays(period), range = pinOn() ? null : days;
   // hours other than the 24 the preset has name the same chip
   const hours = PERIODS.some(([id]) => id === period) ? 0 : periodHours(period);
   const b = el("button", "opt range-opt" + (range || hours ? " on" : ""));
@@ -261,7 +278,9 @@ function renderPeriod(loading) {
   b.onclick = () => {
     if (b.classList.contains("open")) return closeProtoMenu();
     // on a phone the strip is hidden behind the head's menu, which opens it
-    openRangeMenu(b.offsetParent ? b : $("#usageRangeMenu"), range, hours, (from, to) => {
+    const at = b.offsetParent ? b : $("#usageRangeMenu");
+    openRangeMenu(at, days, hours, (from, to, id) => {
+      if (usagePins.includes(id)) return pickPeriod(id);
       const picked = periodDays(from + ".." + to);
       for (const x of seg.querySelectorAll(".opt")) x.classList.toggle("on", x === b);
       b.lastChild.textContent = rangeName(picked);
@@ -274,7 +293,7 @@ function renderPeriod(loading) {
       b.lastChild.textContent = hoursName(n);
       slide(seg, "period");
       pickPeriod("last:" + n + "h");
-    });
+    }, () => openPins(at));
   };
   seg.append(b);
   slide(seg, "period");
@@ -314,8 +333,11 @@ function renderPeriod(loading) {
 }
 
 function pickPeriod(id) {
-  period = id; ledDay = ""; ledOffset = 0;
+  period = periodOf(id); ledDay = ""; ledOffset = 0;
   if (keptPeriod(id)) try { localStorage.setItem("magpie.usagePeriod", id); } catch {}
+  // the allowances aren't read again for a range (loadUsage), but their
+  // credits a day are drawn for it: drawn again now (#8876)
+  if (quotas) renderQuotas(true);
   loadUsage(false, true).catch((e) => status(e.message, "err"));
 }
 
@@ -329,6 +351,48 @@ function rangeName({ from, to, fromAt = "", toAt = "" }) {
   if (!fromAt && !toAt) return from === to ? name(from) : name(from) + " – " + name(to);
   const end = from === to ? toAt || "24:00" : name(to) + (toAt ? " " + toAt : "");
   return name(from) + " " + (fromAt || "00:00") + " – " + end;
+}
+// quickSpan: a span of the Custom menu's, as days counted now
+function quickSpan(id) {
+  const now = new Date();
+  now.setHours(12, 0, 0, 0);
+  const back = (n) => { const d = new Date(now); d.setDate(d.getDate() - n); return d; };
+  const s = {
+    yesterday: [back(1), back(1)],
+    month: [new Date(now.getFullYear(), now.getMonth(), 1, 12), now],
+    lastmonth: [new Date(now.getFullYear(), now.getMonth() - 1, 1, 12), new Date(now.getFullYear(), now.getMonth(), 0, 12)],
+    "90d": [back(89), now],
+  }[id];
+  return s ? { from: dayKeyOf(s[0]), to: dayKeyOf(s[1]) } : null;
+}
+// periodOf: the period id stands for, a span shown as a tab as its days
+function periodOf(id) {
+  const r = usagePins.includes(id) && quickSpan(id);
+  periodPin = r ? id : "";
+  return (periodPinned = r ? r.from + ".." + r.to : id);
+}
+// pinNow: a span shown as a tab read again has its days counted again,
+// a day or a month having turned over since
+function pinNow() {
+  if (!pinOn() || !usagePins.includes(periodPin)) return;
+  const p = periodOf(periodPin);
+  if (p !== period) { period = p; ledDay = ""; ledOffset = 0; }
+}
+if (usagePins.includes(period)) period = periodOf(period);
+// openPins: which of the Custom menu's spans are tabs too. Pinning the
+// span the page is on lights its tab.
+function openPins(anchor) {
+  openProtoMenu(anchor, QUICKS.map(([v, name]) => ({ v, name, note: "" })), [...usagePins], (ids) => {
+    usagePins = ids;
+    try { localStorage.setItem("magpie.usagePins", JSON.stringify(ids)); } catch {}
+    if (!ids.includes(periodPin)) periodPin = "";
+    const hit = !pinOn() && ids.find((id) => { const r = quickSpan(id); return period === r.from + ".." + r.to; });
+    if (hit) {
+      periodOf(hit);
+      try { localStorage.setItem("magpie.usagePeriod", hit); } catch {}
+    }
+    renderPeriod($("#view-usage").classList.contains("loading"));
+  }, "Show as tabs");
 }
 // typedTime reads a time typed into the range menu, "9:30", "0930" or "09:30",
 // as "09:30"; "" when empty, null when it isn't one. The end's "24:00" is
@@ -428,8 +492,9 @@ function noCallsIn(p) {
 // spans a click away, and a month to pick the first day on, then the last.
 // Days after today can't be picked. choose gets the two days, in order.
 // hours is the last N hours the page is on, 0 when it is not; chooseHours
-// gets N from the row at the menu's top.
-function openRangeMenu(anchor, current, hours, choose, chooseHours) {
+// gets N from the row at the menu's top; pins, the pin at the spans' end,
+// which of them are tabs.
+function openRangeMenu(anchor, current, hours, choose, chooseHours, pins) {
   closeProtoMenu();
   const today = dayKeyOf(new Date());
   let start = null; // the first day clicked, waiting for the last
@@ -440,22 +505,23 @@ function openRangeMenu(anchor, current, hours, choose, chooseHours) {
   box.setAttribute("aria-label", t("Pick days"));
   const head = el("div", "pm-head");
   const quick = el("div", "rm-quick");
-  const span = (from, to) => ({ from: dayKeyOf(from), to: dayKeyOf(to) });
-  const now = new Date();
-  now.setHours(12, 0, 0, 0);
-  const back = (n) => { const d = new Date(now); d.setDate(d.getDate() - n); return d; };
-  const quicks = [
-    ["Yesterday", span(back(1), back(1))],
-    ["This month", span(new Date(now.getFullYear(), now.getMonth(), 1, 12), now)],
-    ["Last month", span(new Date(now.getFullYear(), now.getMonth() - 1, 1, 12), new Date(now.getFullYear(), now.getMonth(), 0, 12))],
-    ["90 days", span(back(89), now)],
-  ];
-  for (const [name, r] of quicks) {
-    const b = el("button", "rm-span" + (current && current.from === r.from && current.to === r.to ? " on" : ""), t(name));
+  for (const [id, name] of QUICKS) {
+    const r = quickSpan(id);
+    const b = el("button", "rm-span" + (current && !current.fromAt && !current.toAt && current.from === r.from && current.to === r.to ? " on" : ""), t(name));
     b.type = "button";
     b.title = rangeName(r);
-    b.onclick = (e) => { e.stopPropagation(); closeProtoMenu(); choose(r.from, r.to); };
+    b.onclick = (e) => { e.stopPropagation(); closeProtoMenu(); choose(r.from, r.to, id); };
     quick.append(b);
+  }
+  if (pins) {
+    const pin = el("button", "rm-pin" + (usagePins.length ? " on" : ""));
+    pin.type = "button";
+    pin.setAttribute("aria-label", t("Show as tabs"));
+    pin.setAttribute("aria-haspopup", "menu");
+    pin.dataset.tt = t("Show as tabs");
+    pin.append(svg(PIN_TAB, 12, 1.4));
+    pin.onclick = (e) => { e.stopPropagation(); pins(); };
+    quick.append(pin);
   }
   // the last N hours, up to now: N is kept on this device
   const lastH = el("label", "rm-times rm-hours");
@@ -612,13 +678,23 @@ function renderUsageLoading() {
 // total never reads as if those cost nothing — and with none priced, the
 // count alone. note is that count in words ("" when everything was
 // priced), title the tooltip.
-function costHead(c, note, title) {
+// models, those it couldn't price ([{model, n}]), makes the note a way to
+// price them (unpricedPick)
+function costHead(c, note, title, models) {
   const cost = $("#usageCost");
   cost.replaceChildren();
   cost.title = "";
   if (!c && !note) return;
   if (c) cost.append(el("b", "", c));
-  cost.append(el("span", note ? "unpriced" : "", note || t("effective prices")));
+  const s = el("span", note ? "unpriced" : "", note || t("effective prices"));
+  if (note && models?.length) {
+    s.classList.add("pick");
+    s.setAttribute("role", "button");
+    s.tabIndex = 0;
+    unpricedPick(s, models);
+    s.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); s.click(); } };
+  }
+  cost.append(s);
   cost.title = title;
 }
 // a request magpie sent a provider by itself to test it (SourceProbe)
@@ -732,14 +808,14 @@ function rowBalance(p) {
   if (p.account || featuresOff.has("usage")) return "";
   const cards = sharedBalances((quotas || []).filter((q) => q.provider === p.id && !q.from && q.balance && !q.error));
   if (cards.length < 2) return cards[0]?.balance || "";
-  const on = p.keyList?.find((k) => k.active), own = on && cards.find((q) => q.user === (on.name || on.masked));
+  const on = p.keyList?.find((k) => k.active), own = on && cards.find((q) => q.key ? q.key === on.id : q.user === keyShown(on));
   return keysSum(cards) || own?.balance || "";
 }
 // markBalances puts it on the rows drawn, after the list or a read of
 // Usage's (app.js)
 function markBalances() {
   const byId = new Map((providers?.providers || []).map((p) => [p.id, p]));
-  for (const row of document.querySelectorAll("#providers .row.provider[data-id], #offProviders .row.provider[data-id]")) {
+  for (const row of document.querySelectorAll(PV_ROWS + "[data-id]")) {
     const sub = row.querySelector(".who > .sub"), p = byId.get(row.dataset.id);
     if (!sub || !p) continue;
     const amount = rowBalance(p), had = sub.querySelector(":scope > .pv-bal");
@@ -763,7 +839,14 @@ function keysSumTip(subs) {
 // seats read as the user tells them apart, not as 31****36@qq.com.
 function quotaWho(q) {
   const out = [];
-  if (q.alias) {
+  // a key's card: the key as it is shown now (its name, the user's own,
+  // else its mask), a rename since the card was read too
+  const ks = q.key && !q.from ? quotaShown(q) : null;
+  if (ks && (ks.own || !q.alias)) {
+    const u = el("span", "user" + (ks.own ? " own-name" : ""), ks.text);
+    u.title = ks.text;
+    out.push(u);
+  } else if (q.alias) {
     const a = el("span", "user quota-alias" + (q.named ? " own-name" : ""), q.alias);
     a.title = q.user ? q.alias + " · " + q.user : q.alias;
     out.push(a);
@@ -783,7 +866,8 @@ function quotaWho(q) {
     out.push(s);
   } else if (q.seat) out[0].title += "\n" + t("The same seat as the key plan {name}, shown once, on this account's card", { name: q.seat });
   if (q.sharedKeys) out.push(sharedKeysNote(q));
-  if (q.user || q.alias) out.push(hideAccounts.eye(q.user || q.alias, q.provider));
+  // a key's own name hides nothing to show
+  if ((q.user || q.alias) && !(ks?.own && ks.text !== q.alias)) out.push(hideAccounts.eye(q.user || q.alias, q.provider));
   return out;
 }
 
@@ -1115,6 +1199,9 @@ function usageSum(groups) {
     for (const [k, v] of Object.entries(g)) {
       if (typeof v === "number") s[k] = (s[k] || 0) + v;
       else if (k === "own" && v) s.own = add(s.own || {}, v);
+      // the speeds' histograms too: Other's speed is the median of all its
+      // replies, as the speed ranking's Other is (#8806)
+      else if (k === "rates" && v) s.rates = ledRatesPlus(s.rates, v);
     }
     return s;
   };
@@ -1129,11 +1216,13 @@ function renderUsage() {
   view.classList.remove("loading");
   view.removeAttribute("aria-busy");
   renderPeriod();
-  costHead(fmtCost(u), u.unpriced ? unpricedCalls(u.unpriced) : "", unpricedCallsWhy(u.unpriced));
+  costHead(fmtCost(u), u.unpriced ? unpricedCalls(u.unpriced) : "", unpricedCallsWhy(u.unpriced), (u.models || []).filter((g) => g.unpriced && (g.asked || g.model)).map((g) => ({ model: g.asked || g.model, n: usageTokens(g) })));
 
   const stats = $("#stats");
   stats.replaceChildren();
   const empty = !u.calls;
+  // an empty period says the same itself, beside why it is empty
+  $("#usageScope").hidden = empty;
   $("#chart").hidden = empty;
   for (const id of ["usageAgents", "usageModels"]) $("#" + id).hidden = empty;
   if (empty) $("#usageAgentsHid").hidden = true;
@@ -1221,7 +1310,11 @@ function renderUsage() {
     r.dataset.id = g.id || "";
     r.append(icon(g.icon || "generic"));
     const who = el("div", "who");
-    who.append(el("div", "name" + (g.name ? "" : " faint"), g.name || t("account not recorded")));
+    // a gateway key's name is the user's own label (own-name), not an
+    // account Hide accounts hides
+    // so is the name the user gave an account (Name is AccountShownOf)
+    const own = id === "usageKeys" || id === "usageAccounts" && !!g.account && !!accountNameOf(provById(g.provider), g.account);
+    who.append(el("div", "name" + (g.name ? own ? " own-name" : "" : " faint"), g.name || t("account not recorded")));
     const sub = [];
     if (g.sub) sub.push(g.sub);
     sub.push(t(g.calls === 1 ? "{n} call" : "{n} calls", { n: g.calls }));
@@ -1490,6 +1583,30 @@ async function setModelPrice(model) {
   openModal(ed);
   $("#modal").classList.add("lib");
   cells[0].focus(NO_SCROLL);
+}
+
+// unpricedPick: the "N models unpriced" under a cost, a way to price them
+// (oTcqqywFcEVlCqT on X: 31 of them, and only a right-click on a Models
+// bar, for the six bars shown, could). models is [{model, n}], most tokens
+// first: one opens its price, more a list of them to pick from, each to
+// Set price… The same model from two providers is one: its price is set
+// from any provider, by the id after its last "/", as the bars' is.
+function unpricedPick(b, models) {
+  const byId = new Map();
+  for (const m of models) {
+    const id = m.model.slice(m.model.lastIndexOf("/") + 1);
+    if (id) byId.set(id, (byId.get(id) || 0) + (m.n || 0));
+  }
+  const list = [...byId].sort((x, y) => y[1] - x[1]);
+  if (!list.length) return;
+  b.setAttribute("aria-haspopup", list.length > 1 ? "menu" : "dialog");
+  b.onclick = (e) => {
+    e.stopPropagation();
+    if (list.length === 1) return setModelPrice(list[0][0]);
+    if (b.classList.contains("open")) return closeProtoMenu();
+    openProtoMenu(b, list.map(([id, n]) => ({ v: id, name: id, literalName: true, note: n ? t("{n} tokens", { n: fmtN(n) }) : "" })), "",
+      (id) => setModelPrice(id), "Set a price", "sess-menu", "left", false, list.length > 8 ? "Search models" : "");
+  };
 }
 
 // countable is whether the Usage page's Agents list offers to count a
@@ -1937,7 +2054,7 @@ function renderQuotaHid() {
     r.dataset.id = cardHideKey(q);
     r.append(icon(q.icon));
     const who = el("div", "who");
-    who.append(el("div", "name", quotaName(q)), el("div", "sub", [q.alias || q.user, t({ balance: "Balance", spend: "Cost" }[cardHideKind(q)] || "Plan")].filter(Boolean).join(" · ")));
+    who.append(el("div", "name", quotaName(q)), el("div", "sub", [quotaShown(q).text, t({ balance: "Balance", spend: "Cost" }[cardHideKind(q)] || "Plan")].filter(Boolean).join(" · ")));
     const b = el("button", "text us-unhide", t("Unhide"));
     b.type = "button";
     b.onclick = (e) => { e.stopPropagation(); hideQuotaCards([cardHideKey(q)], false); };
@@ -1996,7 +2113,7 @@ function renderQuotaOff() {
     r.dataset.key = q.checkinKey;
     r.append(icon(q.icon));
     const who = el("div", "who");
-    who.append(el("div", "name", quotaName(q)), el("div", "sub", q.alias || q.user || ""), offSay(q));
+    who.append(el("div", "name", quotaName(q)), shownEl("div", "sub", quotaShown(q)), offSay(q));
     r.append(who);
     if (checkinDue({ ...q, checkinOff: false })) {
       const b = el("button", "text ci-acct", t("Check in"));
@@ -2004,7 +2121,7 @@ function renderQuotaOff() {
       b.onclick = async (e) => {
         e.stopPropagation();
         try { window.ciNowSend || await import(new URL("checkinnow.js", document.baseURI).href); } catch (err) { return statusErr(err); }
-        ciNowSend({ key: q.checkinKey, user: q.user }, q.checkinBy || "", (o) => {
+        ciNowSend({ key: q.checkinKey, user: q.user, name: quotaShown(q).text }, q.checkinBy || "", (o) => {
           b.disabled = !!o.busy;
           b.classList.toggle("busy", !!o.busy);
           if (!o.busy) loadOffCards();
@@ -2383,6 +2500,17 @@ function renderLedgerLoading() {
   }
 }
 
+// callerLine: a request's agent (as at says it), then its gateway key's
+// name in a span of its own: the name is the user's own label (own-name),
+// so Hide accounts doesn't hide it as an account of the same text
+// (0xBCD18E on X)
+function callerLine(r, at) {
+  const s = el("span", "", r.via ? t("{agent} · via {host}", { agent: at, host: r.via }) : at);
+  const key = r.callerKeyLabel || r.callerKeyName;
+  if (key) s.append(s.textContent ? " · " : "", el("span", "own-name", key));
+  return s;
+}
+
 function ledTime(when) {
   const d = new Date(when), now = new Date();
   const opts = { hour: "2-digit", minute: "2-digit", second: "2-digit", ...hourClock() };
@@ -2541,6 +2669,20 @@ function ledTierText(r) {
   return parts.join(" · ");
 }
 
+// ledShown: the account or key a request went out on, by the name it has
+// now (shownOf, app.js): a row keeps the vendor's user, or the key's id
+// and its name then; agy's own call by the sign-in magpie switched it to
+const ledShown = (r) => r.signed_in ? shownOf(r.signed_in.id, r.session_account)
+  : shownOf(r.provider, r.providerAccount, !r.providerAccount && r.providerKeyId, r.providerKeyName);
+// ledLocal: a session file's account, by the name the user gave it in
+// magpie when it is one of magpie's
+const ledLocal = (r) => r.signed_in ? ledShown(r).text : agentShown(r.agent, r.session_account);
+// ledHost: where it went, its account by that name: chatgpt.com as Work
+function ledHost(r) {
+  const a = r.providerAccount, h = r.host || "", i = h.toLowerCase().lastIndexOf(" as ");
+  return a && i >= 0 && h.slice(i + 4).toLowerCase() === a.toLowerCase() ? h.slice(0, i + 4) + ledShown(r).text : h;
+}
+
 // what is known of one request: when, who sent it and from where, what
 // it asked for and what answered, what it cost and took, the id its
 // vendor gave it, the path it went to, and, if it failed, what the vendor
@@ -2556,7 +2698,7 @@ function ledDetail(r) {
     const name = r.agentName || r.agent;
     const at = r.computerName ? t("{agent} · on {computer}", { agent: name, computer: r.computerName }) : name;
     const who = el("span", "who");
-    who.append(icon(r.icon || "generic"), el("span", "", [r.via ? t("{agent} · via {host}", { agent: at, host: r.via }) : at, r.callerKeyLabel || r.callerKeyName].filter(Boolean).join(" · ")));
+    who.append(icon(r.icon || "generic"), callerLine(r, at));
     add("Agent", who);
   }
   // where it came from: kept by the gateway since this version; a row from
@@ -2572,13 +2714,16 @@ function ledDetail(r) {
     // agy's own call on the sign-in magpie switched it to: the account
     // and provider are magpie's record, not the file's
     const where = r.signed_in ? t(r.signed_in.name)
-      : local ? (r.session_account || r.session_provider || t("Local session"))
-      : [r.providerName && t(r.providerName), r.host].filter(Boolean).join(" · ");
+      : local ? (ledLocal(r) || r.session_provider || t("Local session"))
+      : [r.providerName && t(r.providerName), ledHost(r)].filter(Boolean).join(" · ");
     add("Provider", where);
   }
-  // the subscription account that answered, or the key it was sent with
-  if (r.source !== "log") add("Account", r.providerAccount || r.providerKeyName);
-  else if (r.signed_in) add("Account", r.session_account);
+  // the subscription account that answered, or the key it was sent with,
+  // by its name now
+  if (r.source !== "log" || r.signed_in) {
+    const s = ledShown(r);
+    if (s.text) dl.append(el("dt", "", t("Account")), shownEl("dd", "", s));
+  }
   // the id it went out under, when another than the model's (a variant a
   // plugin picked for the effort, a name set upstream): the model's on hover
   add("Sent", r.wire || ledNamed(r, r.model), r.wire ? "led-wire" : "", r.wire ? r.model + " → " + r.wire : r.model_name ? r.model : "");
@@ -2699,7 +2844,7 @@ function ledDetail(r) {
   }
   if (r.reasoning) add("Reasoning tokens", ledNum(r.reasoning));
   if (r.session_provider) add("Recorded provider ID", r.session_provider);
-  if (r.session_account && !r.signed_in) add("Session account", r.session_account);
+  if (r.session_account && !r.signed_in) add("Session account", ledLocal(r));
   if (r.source === "log" && r.session_account && r.session_official_login) add("Login method", t("Official login"));
   if (r.pricing_model) add("API price reference", r.pricing_model);
   // with the archive on, a request it has no copy of says so: from before
@@ -4291,7 +4436,7 @@ function renderLedger() {
     const name = r.agentName || r.agent;
     // one made on another computer, whose usage sync brought (#542)
     const at = r.computerName ? t("{agent} · on {computer}", { agent: name, computer: r.computerName }) : name;
-    who.append(icon(r.icon || "generic"), el("span", "", [r.via ? t("{agent} · via {host}", { agent: at, host: r.via }) : at, r.callerKeyLabel || r.callerKeyName].filter(Boolean).join(" · ")));
+    who.append(icon(r.icon || "generic"), callerLine(r, at));
     // a request magpie made by itself, apart from the agents' own (#1839);
     // one that tested the provider (the editor's Test, Detect APIs, a model
     // list) is counted nowhere, and says so (neiko on Discord)
@@ -4315,10 +4460,10 @@ function renderLedger() {
     // resolved to a provider's name, which would promote an unknown request
     // to an official provider — and the row keeps saying it is a local
     // session. A row whose file names none says only that.
-    const where = local ? (r.session_account || r.session_provider || t("Local session"))
+    const where = local ? (ledLocal(r) || r.session_provider || t("Local session"))
       : mcp ? [r.providerName && t(r.providerName), r.host].filter(Boolean).join(" · ") || "—"
       : search ? [r.providerName && t(r.providerName), r.host, r.providerKeyName].filter(Boolean).join(" · ") || "—"
-      : t(r.providerName) + (r.host ? " · " + r.host : "");
+      : t(r.providerName) + (r.host ? " · " + ledHost(r) : "");
     // the provider's logo before its name, as on the Routing page (Jiabubu
     // on Discord); a session file's record names none for sure, but
     // agy's own call on the sign-in magpie switched it to is that
@@ -4733,7 +4878,32 @@ let sessTopOpen = ""; // the top session opened to its details
 let sessListOpen = ""; // with the Sessions page switched off, the listed session opened here to its details (#2311)
 const sessFull = new Map(); // a top session's key → the session read whole, or "…" while it is read
 
+// What the Overview counts, said where its figures begin, with a way to
+// the calls it leaves out: the three tabs count differently by design, and
+// a reader comparing them took it for a bug (Langanpaibian on X)
+function renderUsageScope() {
+  const [pre, post] = t("Calls through magpie, and those reported by apps. Agents' own calls are under {link}. Local rejections are excluded from totals.").split("{link}");
+  const go = el("button", "link", t("Requests") + " › " + t("not through magpie"));
+  go.type = "button";
+  go.onclick = openNotThrough;
+  $("#usageScope").replaceChildren(pre, go, post || "");
+}
+// the Requests not through magpie over the same period, the filter lent
+// so it goes once the Requests are left, as a click in their chart's does
+function openNotThrough() {
+  if (ledRoute) ledRouteOff();
+  ledReq = null;
+  ledOffset = 0;
+  ledVia = "direct";
+  ledLent.add("via");
+  usageTab = "requests";
+  ledger = null;
+  $("#usageCost").replaceChildren();
+  loadUsage().catch((e) => status(e.message, "err"));
+}
+
 function renderUsageTab() {
+  renderUsageScope();
   const seg = $("#usageTab");
   seg.replaceChildren();
   for (const [id, name] of USAGE_TABS) {
@@ -4767,14 +4937,29 @@ const sessDays = () => SESS_RANGES.find(([id]) => id === sessRange)[2];
 // two answers are the same: with the tags api read them under (readTags in
 // app.js), only when they are one object
 const sameRead = (a, b) => a === b || !(readTags.has(a) && readTags.has(b)) && JSON.stringify(a) === JSON.stringify(b);
-async function loadSessions() {
+// loadSessions reads the Sessions afresh. A first read under way for the
+// same range and filters is joined, not asked again: the page's open and
+// the window's first refresh each began one, five long reads and two
+// watches of the indexing beside the page's other calls, and a browser
+// sends six at a time to one address, so the watch's next look waited
+// behind them and its hero sat on its last figures (yyhhyyyyyy on X)
+let sessFirstRead = null;
+function loadSessions() {
+  if (sessions && sessStats) return readSessions();
+  const key = sessRange + "?" + sessOverQ();
+  if (sessFirstRead?.key === key) return sessFirstRead.read;
+  const read = readSessions().finally(() => { if (sessFirstRead?.read === read) sessFirstRead = null; });
+  sessFirstRead = { key, read };
+  return read;
+}
+async function readSessions() {
   const first = !sessions || !sessStats;
   if (first) renderSessionsLoading();
   const range = sessRange, q = sessOverQ();
   const stop = first ? sessWatchIndex() : () => {};
   let s, st, o;
   try {
-    [s, st, o] = await Promise.all([api("sessions"), api("sessions/stats?days=" + sessDays()), sessOverview(q)]);
+    [s, st, o] = await Promise.all([readOnce("sessions"), readOnce("sessions/stats?days=" + sessDays()), sessOverview(q)]);
   } finally { stop(); }
   if (range !== sessRange) return; // another range was picked meanwhile; its load draws
   const fresh = q === sessOverQ(); // no filter changed meanwhile
@@ -4787,18 +4972,23 @@ async function loadSessions() {
   if (view === "usage" && usageTab === "sessions") renderSessions();
 }
 
-// sessOverview reads a query's overview, once while a read of it is under
-// way: the page's reload, a filter's and a range's each asked for their
-// own, and over a long history each read is a long one (#2278)
-const sessOverReads = new Map();
-function sessOverview(q) {
-  let read = sessOverReads.get(q);
+// readOnce reads path, once while a read of it is under way: each asker
+// gets that read's answer. Over a long history each read is a long one,
+// and every one held another of the six calls a browser sends to one
+// address at a time.
+const pageReads = new Map();
+function readOnce(path) {
+  let read = pageReads.get(path);
   if (!read) {
-    read = api("sessions/overview?" + q).finally(() => sessOverReads.delete(q));
-    sessOverReads.set(q, read);
+    read = api(path).finally(() => pageReads.delete(path));
+    pageReads.set(path, read);
   }
   return read;
 }
+// sessOverview reads a query's overview, once while a read of it is under
+// way: the page's reload, a filter's and a range's each asked for their
+// own (#2278)
+const sessOverview = (q) => readOnce("sessions/overview?" + q);
 
 // the overview's query: the range and the filters
 const sessOverQ = () => new URLSearchParams({ days: sessDays(), agent: sessAgent === "all" ? "" : sessAgent, model: sessModel, cwd: sessFolder }).toString();
@@ -5176,20 +5366,21 @@ function renderSessions() {
   // the range's totals, of every session under the filters
   const used = rows.filter((r) => byAgent(r) && byModel(r) && byFolder(r));
   const tot = { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0, unpriced: 0 };
-  const unpriced = new Set();
+  const unpriced = new Map();
   for (const r of used) {
     for (const k of ["input", "output", "cache_read", "cache_write", "cost"]) tot[k] += r[k];
-    if (!r.priced) unpriced.add(r.model);
+    if (!r.priced) unpriced.set(r.model, (unpriced.get(r.model) || 0) + usageTokens(r));
   }
   tot.unpriced = unpriced.size;
+  const unpricedList = [...unpriced].map(([model, n]) => ({ model, n }));
   // active time isn't told apart by model
   const active = sessModel ? null : acts.filter((a) => byAgent(a) && byFolder(a)).reduce((n, a) => n + a.seconds, 0);
 
   const c = tot.cost ? fmtCost(tot) : "";
-  const unpricedNote = tot.unpriced ? t("Not counted: {models}, with no known price", { models: sessModelNames([...unpriced]) }) : t("Estimated at effective model prices. A model's price at one provider is set in that provider's Model settings and counts over its list price");
+  const unpricedNote = tot.unpriced ? t("Not counted: {models}, with no known price", { models: sessModelNames([...unpriced.keys()]) }) : t("Estimated at effective model prices. A model's price at one provider is set in that provider's Model settings and counts over its list price");
   // a session's models are counted, not its calls: the agents' files price by model
   const unpricedModels = tot.unpriced ? t(tot.unpriced === 1 ? "{n} model unpriced" : "{n} models unpriced", { n: tot.unpriced }) : "";
-  costHead(c, unpricedModels, unpricedNote);
+  costHead(c, unpricedModels, unpricedNote, unpricedList);
 
   // the overview is read again for the filters as they are now; until it is
   // in, the last one stands, dimmed
@@ -5248,6 +5439,10 @@ function renderSessions() {
         const s = el("small", "parts");
         s.append(...usageParts(sub));
         e.append(s);
+      } else if (sub instanceof Node) {
+        const s = el("small", "");
+        s.append(sub);
+        e.append(s);
       } else if (sub) e.append(el("small", "", sub));
       stats.append(e);
     };
@@ -5257,7 +5452,14 @@ function renderSessions() {
       t("Tokens in and out per session: the middle session's, and what nine in ten stay under"), stale ? "stale" : "");
     // counted as the Overview's tokens tile is, by the same pick (#2591)
     tile(fmtN(usageTokens(tot)), usageTokensPick(), [t("{a} in · {b} out", { a: fmtN(tot.input), b: fmtN(tot.output) }), ...(usageWithCache && cacheOf(tot) ? [t("{a} cache", { a: fmtN(cacheOf(tot)) })] : [])]);
-    tile(c || "—", t("cost"), unpricedModels || t("at effective prices"), unpricedNote);
+    // the models it couldn't price, each to set a price for
+    let priceThem = "";
+    if (unpricedModels) {
+      priceThem = el("button", "kpi-unpriced", unpricedModels);
+      priceThem.type = "button";
+      unpricedPick(priceThem, unpricedList);
+    }
+    tile(c || "—", t("cost"), priceThem || t("at effective prices"), unpricedNote);
     // input leaves out what was read from the cache and written to it
     const prompt = tot.input + tot.cache_read + tot.cache_write;
     tile(fmtN(tot.cache_read), t("cache read"), tot.cache_read && prompt ? t("hit rate {p}", { p: hitPct(tot.cache_read / prompt) }) : "", tipOf(tot.cache_read && hitTip(tot.cache_read, prompt), tot.cache_write ? t("{n} written", { n: fmtN(tot.cache_write) }) : ""));
@@ -5303,8 +5505,9 @@ function renderSessions() {
   // matches one session says "1 session", not "1 of 2600", which read as if
   // the rest were behind a "Show more" that isn't there (yetone, #1019).
   // Nothing left to draw, the note is just the list's length, in words a
-  // reader uses: one session is a session, not "1 sessions".
-  const parts = [t("Totals count native sessions and gateway requests with a session ID")];
+  // reader uses: one session is a session, not "1 sessions". What the
+  // totals count is said over them (#sessScope), as each tab says its own.
+  const parts = [];
   if (sessDrawn !== null) {
     parts.push(sessDrawn < sessTotal
       ? t("showing {drawn} of {n}", { drawn: sessDrawn, n: sessTotal })
@@ -6122,8 +6325,13 @@ function refreshUsage(now = false) {
   }
   const run = async (want) => {
     try {
+      pinNow();
       if (usageTab === "sessions") {
         if (sessions && (want || performance.now() - sessionsAt > 15e3)) { sessionsAt = performance.now(); await loadSessions(); }
+        // a first read that failed is read again, by the timer or the
+        // reload: nothing else asked again, and the page stayed on its
+        // skeleton until it was opened anew
+        else if (!sessions || !sessStats) await loadSessions();
       } else if (usageTab === "requests") {
         // the newest page takes the requests as they come; an older one stays put
         if (ledger && (want || !ledOffset)) await loadLedger(true);
@@ -6137,7 +6345,7 @@ function refreshUsage(now = false) {
         else if (usage && performance.now() - quotasAsked > 60e3) { quotasAsked = performance.now(); loadQuotas(); }
         if (usage) {
           const p = period, k = usageKey(), read = ++usageRead;
-          const u = await api("usage?period=" + encodeURIComponent(p) + usageZoneQ());
+          const u = await readOnce("usage?period=" + encodeURIComponent(p) + usageZoneQ());
           if (read === usageRead && view === "usage" && usageTab === "usage" && p === period) {
             usageFor = k;
             if (JSON.stringify(u) !== JSON.stringify(usage)) { usage = u; renderUsage(); }

@@ -4,6 +4,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"debug/buildinfo"
 	"fmt"
 	"io"
@@ -145,6 +146,10 @@ type Field struct {
 	// to" moves a connected Codex from one wiring to the other, where Set
 	// alone only says which one the next connect takes.
 	Rewire func(string) error
+	// Gone, when set, is a value of the user's a sync took off the field,
+	// its model no longer given to the agent, to be put back when it is
+	// (Pi's subagents, piSubagentSynced): the row shows it, "" for none
+	Gone func() string
 }
 
 // owns says v is the user's own in f: f is Own, or v is a value OwnValue
@@ -293,6 +298,12 @@ type Agent struct {
 	// on X: Codex and Orca switched each other with nothing said why).
 	Runs     func() []*Agent
 	OffTakes func() []*Agent
+	// MenuIn, for an app that runs other agents and puts magpie's models
+	// in the model menu of one of them alone (Paseo: Claude Code's, not
+	// Codex's), names that agent, and off says the app has it turned off,
+	// as the app's own config says; false where that can't be read. The
+	// Agents page says where the models went (BoYanZh, #9088).
+	MenuIn func() (name string, off bool)
 	// EndFailover takes out what account failover wrote, for magpie
 	// quitting: left there, the agent would be pointed at a gateway that
 	// no longer answers, and retry till magpie is open again (Leon920717
@@ -512,7 +523,7 @@ var Running = func(patterns ...string) bool {
 		return len(patterns) > 0
 	}
 	for _, pat := range patterns {
-		if err := proc.Command("pgrep", "-f", pat).Run(); err == nil {
+		if _, err := proc.Ask(context.Background(), "pgrep", "-f", pat); err == nil {
 			return true
 		}
 	}
@@ -777,7 +788,7 @@ func (a *Agent) Values() map[string]string {
 // on, as the agents' lists name it (#8645).
 func (a *Agent) Picks(f Field, cur map[string]string) []Option {
 	opts := shownLabels(f.Options(cur))
-	if !provider.OwnModelsHidden(a.ListsFor()) || !slices.ContainsFunc(opts, func(o Option) bool { return o.Ref != "" }) {
+	if !provider.OwnModelsLeftOut(a.ListsFor()) || !slices.ContainsFunc(opts, func(o Option) bool { return o.Ref != "" }) {
 		return opts
 	}
 	return slices.DeleteFunc(slices.Clone(opts), func(o Option) bool { return Own(o) && o.Value != cur[f.Key] })
