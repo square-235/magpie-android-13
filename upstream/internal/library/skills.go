@@ -379,7 +379,13 @@ func markedHash(p string) (string, bool) {
 // copyIn puts a copy of the library's skill at p, marked as magpie's, in
 // place of a link: made beside it and put in the place of what is there,
 // so the agent never finds half of one.
-func copyIn(p, name string) error {
+func copyIn(p, name string) error { return copyInAs(p, name, "") }
+
+// copyInAs is copyIn with the copy's SKILL.md naming it as instead, for an
+// agent that drops the skill by the name it gives (skill_specname.go);
+// "" keeps the library's. The mark says the name, the library's hash it
+// was made from, and the name line it had, for an edit taken back.
+func copyInAs(p, name, as string) error {
 	lib := skillDir(name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -392,7 +398,17 @@ func copyIn(p, name string) error {
 		os.RemoveAll(next)
 		return err
 	}
-	if err := markCopy(next, "copied from "+lib+" by magpie, and copied again when it changes\n"); err != nil {
+	says := "copied from " + lib + " by magpie, and copied again when it changes\n"
+	if as != "" {
+		from := hashDir(realDir(lib))
+		was, err := giveName(next, as)
+		if err != nil {
+			os.RemoveAll(next)
+			return err
+		}
+		says += renameMark(as, from, was)
+	}
+	if err := markCopy(next, says); err != nil {
 		os.RemoveAll(next)
 		return err
 	}
@@ -833,6 +849,11 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 		if s == nil || !t.readsSharedDir() || isShared {
 			return false
 		}
+		// by a name the agent drops, it has the skill there for nothing:
+		// it gets a copy of its own, named as it takes (skill_specname.go)
+		if l.nameIn(t, sharers, s.Name) != "" {
+			return false
+		}
 		if skipsJunctions(id) && linked(filepath.Join(sharedSkillsDir(), s.Name)) {
 			return false
 		}
@@ -874,7 +895,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 	slash := slashFor(t, all, sharers, routed)
 	dropStubs(t, slash, res)
 	if !t.Gone {
-		defer l.placeRouter(t, routed, slash, a, res)
+		defer l.placeRouter(t, sharers, routed, slash, a, res)
 	}
 	var mine []string
 	for _, name := range a.Skills {
@@ -917,6 +938,10 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 		if routed[s.Name] {
 			continue
 		}
+		// one by a name the agent drops goes as a copy naming it as it
+		// takes (skill_specname.go)
+		as := l.nameIn(t, sharers, s.Name)
+		cp := cp || as != ""
 		// in a WSL distro, magpie's one copy there is what the agent's
 		// link leads to (wsl_skills.go): made, or made again, first
 		if t.Store != "" && !cp {
@@ -986,7 +1011,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 			// (Windows without the right to) and left a copy instead
 			again := cp && linked(p)
 			if ours(p, s.Name) && !linked(p) && l.libHash(s.Name) != "" {
-				current, err := copyIsFresh(p, l.libHash(s.Name), l.untouched[p])
+				current, err := copyHolds(p, l.libHash(s.Name), as, l.untouched[p])
 				if err != nil {
 					res.fail(id, "skill:"+s.Name, err)
 					continue
@@ -994,7 +1019,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 				again = !current
 			}
 			if ours(p, s.Name) && again {
-				if err := copyIn(p, s.Name); err != nil {
+				if err := copyInAs(p, s.Name, as); err != nil {
 					res.fail(id, "skill:"+s.Name, err)
 				} else {
 					res.changed(id)
@@ -1034,7 +1059,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 		}
 		put := link
 		if cp {
-			put = copyIn
+			put = func(p, name string) error { return copyInAs(p, name, as) }
 		} else if t.Store != "" {
 			put = func(p, name string) error { return agent.WSLSymlink(t.Agent, filepath.Join(t.Store, name), p) }
 		}
@@ -2088,6 +2113,8 @@ func UpdateSkill(name string, replace bool) (*Result, error) {
 // repository once, and writes the agents once. A skill that couldn't be
 // fetched is said in Unupdated, as is one changed here since it was
 // fetched, which is left as it is; the others are updated all the same.
+// A skill added since to a folder the user took whole is taken in
+// (takesAll), said in Installed.
 func UpdateSkills() (*Result, error) { return updateSkills(nil) }
 
 // UpdateSomeSkills is UpdateSkills for the skills named only: those a
@@ -2141,7 +2168,20 @@ func updateSkills(names []string) (*Result, error) {
 		}()
 	}
 	wg.Wait()
+	// and the skills added since to a folder the user took whole
+	// (takesAll), fetched as the others are, before the change begins
+	var adds *newAdds
+	take := lookInWhole(l, f)
+	if len(take) > 0 {
+		var err error
+		if adds, err = prepareNew(take); err != nil {
+			for _, n := range take {
+				failed = append(failed, Problem{What: "skill:" + n.Name, Error: err.Error()})
+			}
+		}
+	}
 	sort.Slice(failed, func(i, j int) bool { return failed[i].What < failed[j].What })
+	in := &installed{}
 	res, err := change(func(l *Library) error {
 		var names []string
 		checks.Lock()
@@ -2163,11 +2203,22 @@ func updateSkills(names []string) (*Result, error) {
 				failed = append(failed, Problem{What: "skill:" + up.name, Error: err.Error()})
 			}
 		}
+		// one that can't be added is said, and the updates are kept
+		if adds != nil {
+			if err := adds.install(l, in); err != nil {
+				for _, n := range take {
+					if !slices.Contains(in.added, n.Name) {
+						failed = append(failed, Problem{What: "skill:" + n.Name, Error: err.Error()})
+					}
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	res.Installed, res.Skipped = in.added, in.skipped
 	res.Updated = []string{}
 	for _, up := range ups {
 		if !slices.ContainsFunc(failed, func(p Problem) bool { return p.What == "skill:"+up.name }) {
