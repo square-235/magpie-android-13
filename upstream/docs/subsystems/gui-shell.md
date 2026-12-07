@@ -29,6 +29,7 @@ three.
 | No GUI build | `-tags nogui` builds magpie without the GUI: `hasGUI` is false and `runGUI` says to use `magpie tui`. The files of `internal/gui` that need Wails build under `!nogui`. | [`gui_off.go`](../../internal/cli/gui_off.go) |
 | Open at login's program | The record (a Run value on Windows, a launch agent on the Mac, an XDG entry on Linux) starts its program with `tray`, which only the app can open. Whichever build turns it on, Settings' switch or `magpie autostart on` from the app or the terminal build, it names the app (`atLogin`): the app names itself, and a build with no GUI (magpie-cli) names the app it goes with (`appFor`): `magpie.exe` beside it, else the copy `update.InstalledApp` finds, on Windows; magpie.app in /Applications, else ~/Applications, on the Mac. On Linux, where the two share install.sh's path and a program elsewhere can't be told apart, it names none and says so (`ErrNoApp`), unless a package's own entry starts magpie. Which build a program is comes from its headers (`showsTray`: a GUI-subsystem PE, a Mach-O loading WebKit), never from running it. The app opening repairs a record a terminal build wrote before this (#5308): on Windows the Run value, keeping its arguments and Task Manager's switch; on the Mac the launch agent. A record naming another copy of the app, or a program that isn't there or can't be read, is left. See `TestAnyBuildNamesTheAppInTheRunKey` and `TestRefreshRepairsATerminalBuildsRunValue` (real registry, under a key of the test's own), `TestTerminalBuildNamesTheMacApp`, `TestRefreshRepairsATerminalBuildsLaunchAgent`, `TestTerminalBuildOnLinuxWritesNoTray`, `TestShowsTray`. | [`autostart.go`](../../internal/autostart/autostart.go), [`tray.go`](../../internal/autostart/tray.go), [`autostart_windows.go`](../../internal/autostart/autostart_windows.go), [`autostart_darwin.go`](../../internal/autostart/autostart_darwin.go) |
 | The terminal quitting | `magpie tui` that served the gateway with an agent connected hands the gateway on as it quits, on Linux where nothing opens magpie at login (a WSL distro, a server over SSH; zaidu259434 on X): `keepGateway` starts magpie's service when it is installed, installs it (`daemon.Install`) when the user never removed it (`daemon.Removed`, a mark `magpie daemon uninstall` leaves), and otherwise starts `magpie serve` in its own session (`serveInBackground`, log in magpie's cache). Elsewhere, or with nothing connected, it only says the gateway stopped. Where magpie opens at login (`autostart.Enabled`, which on Linux counts a package's own autostart entry, also on a box no desktop logs into) it leaves the gateway to the app, and the note says `magpie autostart off` has the terminal hand it on where no desktop logs in (`atLoginNote`, #3756). | [`keep.go`](../../internal/tui/keep.go) |
+| The terminal with no agents | `magpie tui` decides gateway mode as `magpie web` does (`gatewaymode.Decide`: Settings' On or Off, then `--gateway`, a container, no agent found here), and in it leaves the Agents page out, the keys numbering the pages shown. In gateway mode, or with no agent to set, it opens on Providers; it used to quit with "no supported agents found", which left a server or a container with no terminal pages at all (sppp on Discord). The Agents page with no agent on it (gateway mode turned off) says in one line that other computers' agents connect through Remote magpie or `magpie agent config`, and a row's keys do nothing there; `magpie ls` with no agent names `magpie agent config <agent> --gateway`. See `TestNoAgentsOpensOnProviders`, `TestTUIGatewayModeFollowsSettings`, `TestTUIGatewayFlag` and `TestListNoAgentsSaysAgentConfig`. | [`tui.go`](../../internal/tui/tui.go), [`gatewaymode.go`](../../internal/gatewaymode/gatewaymode.go) |
 | The app quitting | A Quit the user chooses (the tray's Quit, the panel's and window's Quit, Command-Q on the Mac) while agents are connected to the gateway this process serves asks first (see [A Quit asks while agents go through magpie](#a-quit-asks-while-agents-go-through-magpie)). Closing the window only hides it: magpie stays in the menu bar or the system tray and the gateway keeps serving, on Windows too. | [`quitask.go`](../../internal/gui/quitask.go), [`quitask_app.go`](../../internal/gui/quitask_app.go), [`quitask.js`](../../internal/gui/assets/quitask.js) |
 
 ## Agent installation
@@ -191,11 +192,25 @@ apart from this computer's (huige545 on X). On Usage, `remoteGroups` in
 puts a remote's cards of several providers on one card named for that
 computer, each provider a box there as a bound one is (`drawBound`),
 named without the computer (`fromName`: "Codex", not "Codex · Office").
+Its heading spans the card, and its boxes stand side by side, as many
+columns as fit at 260px and no more than it has providers, one column on
+a narrow card (`.subscription-remote` in app.css; Emin on Discord: on a
+wide window one card stood its four providers in one tall column).
+Each box's logo moves it among that remote's providers only, by drag or
+Alt+arrows, as a card's does (`remoteUsageHandle`, `dragCards` with
+`remoteUsageLayout`, a grid row as tall as its tallest box), its grip
+4px inside the box's border. `moveRemoteUsage` saves the cards on the
+page, then the remote's providers, then what the order named that isn't
+shown, so the remote's card keeps its place; a failed save puts the
+order back. `byUsageOrder` puts a remote's card at the earlier of its
+own place and its computer's card's, and on that card in the
+providers' own order: either order holds when the other is changed, a
+card left alone (one provider) or arranged in the tray moves as it
+did, and the tray's Usage tab follows the providers' order.
 The card has no figures, spend row or "Show on its own" of its own, and
-sits where its first card was; dragged, it is saved by the remote's id,
-which `byUsageOrder` ranks the remote's cards by. A remote with one
-provider's cards keeps that card ("Codex · Office"), and a remote that
-couldn't be read keeps its own card saying why. A card the user merged
+sits where its first card was; dragged, it is saved by the remote's id.
+A remote with one provider's cards keeps that card ("Codex · Office"),
+and a remote that couldn't be read keeps its own card saying why. A card the user merged
 into another, or merged others into, stays as they put it. In the tray
 panel's Allowances tab, `panelPageCut` orders this computer's cards
 first, then unread remotes' own cards, then each read remote's, and
@@ -203,7 +218,12 @@ first, then unread remotes' own cards, then each read remote's, and
 section under the computer's name and a hairline; a balance run never
 joins two computers. The arranging lists the rows in the same order.
 `usage-remote-group.test.cjs` covers both, in both engines and all five
-languages, at 1000/420px and 440/360px, with the gaps to the cards beside.
+languages, at 1600/1000/420px and 440/360px, with the gaps to the cards beside.
+A remote's card alone is resized between 1600, 1000, 420 and 360px,
+open and folded, for its columns, heading, gaps and grips; its
+providers are dragged across columns and rows through a quota read,
+moved by keyboard, cancelled with Escape, saved through a reload, put
+back on a failed save, and arranged beside the card's own move.
 A remote whose routing group the user ticked, on a magpie there too old
 to tell the group's providers, has a `<remote>/~groups` card in its
 group: `fromName` names it *Routing groups*, and its reason is
@@ -280,8 +300,12 @@ JSON; a group of one reply tells that reply's own figure. Rates are shared
 between copies of a sum and never changed in place: adding makes new ones.
 A chart's parts don't send them; `settle` puts each part's median in
 `Part.TPS` (`tps`). The page's `ledSpeed` and `ledFloor` in `app.js` take
-the same median (`ledHistMedian`), and Other's row adds the histograms up
-(`ledRatesPlus`). The sums (`DecodeOut` over `DecodeMs`) stay for a
+the same median (`ledHistMedian`), and the Usage tab's folded Other row adds
+the histograms up (`ledRatesPlus`). The Requests ranking has no Other row:
+every provider, model or agent is a row of its own, and those past the
+chart's 7 colours (`LED_SHOWN`) keep the chart's grey Other as their swatch
+(`drawLedRank`, connor_yang on Discord; `usage-rank-flat.test.cjs`). The
+sums (`DecodeOut` over `DecodeMs`) stay for a
 magpie before rates. `TestGroupSpeedIsTheMedianOfItsReplies` has the
 reporter's shape. The Routing page's session "Avg. speed" stays summed
 tokens over summed time, as its tooltip says, beside the same over each
@@ -610,6 +634,19 @@ remote whose read failed, or whose card of the row's family failed there
 with the reason on hover, never a figure and never nothing; a remote that
 holds this computer's key tells why the same way (`errRemoteHeld`). See `routing-remote-windows.test.cjs`.
 
+Every row on the page names a window by its short name in its line, the
+whole name only on hover: `winShort` in `client.js` (5h, 7d, "7d · Opus"
+for a model's own week through app.js's `shortWindow`, a pool's "Gemini ·
+5h", a quota group's name as the user wrote it). A weighed row's figure
+("7d 45% used"), the windows line under its bar, a fold's figure, an
+account routing didn't weigh, a remote's member (`remoteWinsOf`) and the
+Accounts list's carded line and windows line (`winLine`'s `line`) all use
+it; `winsOf`'s whole names (`text`) are for tooltips (Yi_timeL on X: in
+one group, a remote's Claude members said "7d" and its ChatGPT ones "7
+天"; `routing-window-names.test.cjs`). A window entry in the Accounts list
+carries its whole name as `tip`; `title` is kept for why a remote's read
+failed, which keeps the row in sight (`remoteBad`).
+
 The refresh beside the Accounts and keys heading (`#rtReadAllowances`,
 #1834) reads them again by hand: `loadQuotas("all")`, the asked read the
 Usage page's Refresh now makes. It turns while the read is on its way,
@@ -738,7 +775,23 @@ as new quotas are, no group's editor is open and no field of the section
 is in use: an answer that comes in then waits for the next draw, so
 nothing moves under the field being typed in. The tray panel draws no
 cards and never asks. `savingLine` draws nothing for a group with no priced call or less
-than a cent saved. It reads nothing but the usage ledger, so it adds
+than a cent saved. The line is put away with the page's savings panel:
+its Hide (`noSavingsPanel`) or Settings › General's Routing savings Off
+(`noSavings`) hides every group's line too (routing.css, at once), and
+`askSavings` doesn't ask while either is set (`savingsAway`), asking
+again as soon as the root's mark is cleared (chen, 12-06: "没必要").
+The lines also go on their own, the panel and the small cards kept
+(chen, 12-07): a right-click on a line opens the app's menu
+(`openRowMenu`, not the card's) with Hide this line alone, which saves
+`noGroupSavings` through `/api/settings/savings` `{"groups":false}`, puts
+`data-group-savings` on the root (from boot.js too, so a reload never
+draws them) and says Settings › General › Advanced brings them back.
+That fold has its row, Savings on group cards, and opens by itself
+while the lines are away. Routing savings On clears `noGroupSavings`
+with the panel's and the cards' marks, since On shows everything Off
+hid (OnurBennm on X); a save of the Settings page that doesn't turn
+Routing savings On never changes it (`settingsapi.Merge`). See
+`routing-group-save-hide.test.cjs` and `TestSettingsNoGroupSavings`. It reads nothing but the usage ledger, so it adds
 nothing to a request. See `group_savings_test.go` and
 `routing-group-savings.test.cjs`.
 
@@ -758,7 +811,10 @@ left, used, and their trend at a glance):
   by its Credits, 2.7M left, while every card's Weekly was used up,
   and OpenCode by its Month while its 7 days had less). One of those
   used up and telling no figure leaves the account out, its reason
-  that window used up and when it is back (`spentSay`). A window of a
+  that window used up and when it is back (`spentSay`), then why its
+  whole isn't told (`notCounted`): Meoo's four accounts each said only
+  "积分用量 used up", which read as the reason (chen on Discord,
+  v0.1.5847). Where its whole is told, it counts at none left. A window of a
   few hours counts only where an account has no longer one that tells
   a figure: it is back within hours, and its bar says when it is used
   up. The tooltip says how the window was chosen. A window is told one
@@ -792,7 +848,16 @@ left, used, and their trend at a glance):
     million of the group's tokens cost there at those prices (`costs`,
     below), else what the account's own calls cost a million. The
     readings are the window's kept history (`provider.QuotaHistories`,
-    45 days) since it last started. A stretch where the share fell with
+    45 days) since it last started. A window with no reset that tells
+    its whole (`limit`) is topped up by grants, not started again:
+    Raccoon's Daily pool, given 300 of its 4,200 credits a day, and a
+    Meoo account's daily login, read as starting again each day, so a
+    day's readings were too few (chen on Discord, v0.1.5847). History
+    keeps such a window's whole with each reading (`QuotaPoint.Limit`),
+    a rise between two that tell one carries on (`topUp`), each
+    reading is what it left of the last whole (`inAmounts`), and a
+    grant's stretch and its calls are left out of the fit. Readings
+    kept before 2026-12-07 tell no whole and still start it again. A stretch where the share fell with
     no call of magpie's is use outside magpie, left out; a call while
     the share stood still goes with the next fall. The whole is the
     spend over the fall used, checked against a fit through the origin:
@@ -828,13 +893,24 @@ left, used, and their trend at a glance):
   An account that can't be told (unread, no share, not read since its
   window started again, or any `holdsWhy`: under 5% used, no clock, a
   clock but no length,
-  before magpie's log, nothing routed, maybe paid from credits; for a
+  before magpie's log, nothing routed, maybe paid from credits, maybe
+  paid from a balance of its own; for a
   share-used plan its `spendWhy`: a short window, too few readings, too
   little moved, too much outside magpie, a loose fit, a call with no
-  price) is left
+  price; else what the page sees itself: another magpie's account, a
+  model family's window, a pool whose models aren't known, a window
+  whose using up doesn't stop the account, a key naming no account
+  beside another of its provider) is left
   out of the sum, never silently: the row says `n/N accounts` when one
   is left out, and the tooltip names each with its reason
-  (`notCounted`). Pay-as-you-go members hold no figure. The bar is what
+  (`notCounted`). "not reckoned yet" is only for a card magpie hasn't
+  reckoned at all. A card's balance (`balance`) keeps its windows from
+  being reckoned only when it is a purse of its own beside them
+  (`paidApart` in `internal/usage/window_holds.go`: Codex's credits, a
+  ClinePass key's balance), said as `holdsWhy` `balance`. One that is a
+  window's own left told again, in that window's unit (Meoo's "0 积分"
+  beside its 积分用量, chen on Discord, v0.1.5874), is not, and the
+  window is reckoned or says why as any other. Pay-as-you-go members hold no figure. The bar is what
   is left of the sum.
 
   Windows of different lengths (a plan's credits beside a weekly
@@ -941,15 +1017,19 @@ the tray panel's line, and keeps the Routing groups page's panel (chen,
 The page's card has a Hide of its own, a text button before its chevron
 while the card is open (folded, the row is the sum and the chevron; Hide
 fades in and out with the periods and Share, chen, 12-06): it hides that
-card alone, the small cards kept, and the status line says where it
+card and each group's saving line, the small cards kept, and the status line says where it
 comes back (chen, 12-06; `noSavingsPanel`,
 through `{"panel":false}`, on the root from boot.js as
 `data-savings-panel`, so it is gone from the first paint).
-Settings › General's Routing savings (`noSavings`) hides all three when
-Off, and On brings all three back, clearing `noSavingsCard` and
-`noSavingsPanel` (in `settingsapi.Merge` and the savings route's
-`{"on":true}`); a `noSavings` the × saved before 12-05 keeps all three
-away until then.
+Settings › General's Routing savings (`noSavings`) hides all three, and
+the groups' saving lines, when Off, and On brings all three and the
+lines back, clearing `noSavingsCard`, `noSavingsPanel` and
+`noGroupSavings` (in `settingsapi.Merge` and the savings route's
+`{"on":true}`; OnurBennm on X); a `noSavings` the × saved before 12-05
+keeps all three away until then. Another window (the tray panel, a
+second browser) follows a change as it reads the state again on focus:
+`load` calls `routingSavedShown` once that read lands, since the focus's
+own tick looks before it has.
 The × sits on the card's top right corner, half outside it, over neither row
 and never on the chevron, which the row's overflow had pushed under it
 in a narrow sidebar; with a mouse it shows while the pointer is over
@@ -1562,7 +1642,7 @@ covers it in both engines, every language and a narrow window.
 - The tray panel is as tall as the tab showing, from `panelMin` to `panelMax` and the screen's room (`panelFrame` in [`textsize.go`](../../internal/gui/textsize.go)), and shrinks as well as grows: `fit` in [`app.js`](../../internal/gui/assets/app.js) lays every tab out to measure the one showing and asks `/api/window/fit` for its height. A section of `#view-agents` is counted for the tab its id is mapped to in `fit` (the Agents tab's list, the Artifacts tab's newest artifacts, `#panelArt`, a tab a right-click on it turns off, `panelArtHidden` in [artifacts.md](artifacts.md), and each other tab's section); one left out of the map is counted for every tab. A tab picked glides the panel's edge there (`TAB_GLIDE`, 240ms on app.css's `--ease-out`; a jump under reduced motion), which `glidePanel` carries out by the tray icon: on the Mac the system animates the frame with its top edge under the menu bar, elsewhere `stepGlide` sets the size a frame at a time through `sizeOpenPanel` ([`panelrefit.go`](../../internal/gui/panelrefit.go)), which on Linux places the panel by the icon again. On Windows every refit of the open panel (the fit, each glide step, a text size) keeps the place the tray gave it as it opened, its centre and the edge by the taskbar held inside the work area (`panelRefit`, `TestPanelRefitKeepsItsPlace`, `TestOpenPanelRefitsInPlaceOnWindows`): asking the tray for the icon's place again moved it, since an icon in the taskbar's overflow flyout is put flush right as it opens and over the flyout's arrow once the flyout closes (jiangshangmuyun on X). It was held at the tallest tab's height (#124) until a short tab sat over empty room once a tall one had been opened (refeccd on Discord). See `panel-fit-tabs.test.cjs`.
 - The Usage page's cards and the tray panel's Allowances tab share one order, `settings.UsageOrder` (`byUsageOrder`). In the panel a balance-only card stands where that order puts it, and balances next to each other share one *Balances* grid (`panelBalances`, #1510); none is gathered after the plans. The panel's *Arrange* (`panelArrange`) moves rows in it and hides subscriptions from that tab alone (`settings.PanelUsageHidden`); both save through `POST /api/usage/arrange`, which changes only the field it is sent, and the Settings save keeps both. Hiding is display only: a menu bar cell's card shows though hidden (`panelPeek`). The panel also leaves out what Usage › Overview hides (onkashiko on X: a card hidden in the main window still showed in the panel): a card whose `cardHideKey` is in `settings.UsageCardsHidden`, left out before `keyCards` puts a key's balance on its plan's card as on the Overview (a balance hidden leaves the plan's card without it, a plan hidden leaves its balance on its own), and the rows in `settings.UsageWindowsHidden` (`withoutHiddenRows`). A subscription whose every card the page hides counts as hidden in the foot and in *Arrange* (both from `panelPageCut`, in the Usage plugin's page.js, which every window loads), and *Show* there drops its cards from `UsageCardsHidden` too, since the panel follows the page. Only a setting makes *Arrange* call one hidden: a subscription left with no card for another reason is not, since its *Show* could bring nothing back (`gone` needs a card of it; FakeshadowzZ on X). The panel reads settings again each time it is shown (`loadBack`), so a hide in the main window reaches it with no restart. See `TestUsageArrangePanelHidden`, `panel-arrange.test.cjs`, `panel-page-hidden.test.cjs`, `panel-arrange-not-hidden.test.cjs`, `panel-hidden-balance.test.cjs` and `panel-balance-order.test.cjs`.
 - A balance card in the panel names its account under the provider's name, by the name the user gave it before the account itself (`panelWho`, which `panelQuotaCard` uses too), so two balances under one provider can be told apart (#2805, broven). A balance with no account is its provider's name alone. Hide accounts masks the account there as on an account's card, and a name the user gave it keeps its words (`.own-name`). See `panel-balance-user.test.cjs`.
-- An allowance card can be hidden from Usage › Overview (whqtian_07012 on Discord: StepFun's plan wanted, its balance not). The card's "…" button at its head's end (`quotaCardMore`; jen_celeus on X looked for a way to hide OpenCode Zen's card, which has no usage to show, and found none), a right-click, or a long press on a touch screen (`quotaCardMenus` in `plugins/usage/page.js`) opens the app menu with *Hide from Overview*. The button shows as the card is hovered, at the head's end, with room kept for it either way (drawn over the end, it hid "Show the other accounts in brief", normalcoder_ on X; `usage-card-menu-room.test.cjs`); where nothing hovers it is always shown, drawn at 22px and taken at 44 on a phone; an account of a card with several says *Hide this account from Overview*, and a plan card carrying its key's balance (`keyCards`) also offers *Hide its balance from Overview*, which keeps the plan. Each is kept by its tray card id and kind (`cardHideKey`: `stepfun|balance`, `kimi|me@x|plan`) in `settings.UsageCardsHidden` through the same `POST /api/usage/arrange` (`cardsHidden`), and kept by the Settings save. `overviewCards` leaves them out before `keyCards`, so routing, caps, the counting and the Accounts list never hear of it; the tray panel's Allowances tab, the menu bar's cells, tooltip and Windows' tray figure (`trayShown`), and `magpie tui`'s Usage page leave it out too (above, and `provider.ShownQuotas`). A cell naming an account takes its card the Overview still shows (its balance with its plan hidden); a cell following the account in use is left empty while that account's card is hidden, rather than moving to another. `settings.TrayUsages` keeps the cell, so it comes back with the card, and `POST /api/usage/arrange` wakes the menu bar (`onTrayUsage`) when `cardsHidden` or `windowsHidden` is sent, with no restart. See `TestTrayLeavesOutWhatTheOverviewHides` and `TestUsageArrangeWakesTheMenuBar`. Such a card's menu offers *Show in Overview*, not Hide again, since the "{n} hidden" line leaves it out while it shows. A "{n} hidden" line under the cards (`#quotaHid`, `renderQuotaHid`) opens them, each with *Unhide*, and *Show all* from two. The line is drawn in `--muted`, not `--faint`, so it can be read and found (3:1 or more), and while any are hidden every card's menu ends with *Show {n} Hidden*, which opens the line with the keyboard on it and brings it into sight on the menu's click (`openHidden`; yuu003348 on Discord found no way back). See `TestUsageArrangeCardsHidden`, `usage-cards-hide.test.cjs`, `usage-card-more.test.cjs` and `usage-hidden-way-back.test.cjs`.
+- An allowance card can be hidden from Usage › Overview (whqtian_07012 on Discord: StepFun's plan wanted, its balance not). The card's "…" button at its head's end (`quotaCardMore`; jen_celeus on X looked for a way to hide OpenCode Zen's card, which has no usage to show, and found none), a right-click, or a long press on a touch screen (`quotaCardMenus` in `plugins/usage/page.js`) opens the app menu with *Hide from Overview*. The button shows as the card is hovered, at the head's end, with room kept for it either way (drawn over the end, it hid "Show the other accounts in brief", normalcoder_ on X; `usage-card-menu-room.test.cjs`); where nothing hovers it is always shown, drawn at 22px and taken at 44 on a phone; an account of a card with several says *Hide this account from Overview*, and a plan card carrying its key's balance (`keyCards`) also offers *Hide its balance from Overview*, which keeps the plan. Each is kept by its tray card id and kind (`cardHideKey`: `stepfun|balance`, `kimi|me@x|plan`; the card of one of a provider's keys by the key's fingerprint, `relay|<KeyID>|balance`, never the key's name, which a rename changed and two keys could share: ManTouMT, #9103, `provider.QuotaCardID`, `trayCardID` in app.js, so a menu bar cell of such a key in `settings.TrayUsages` is kept by it too (one an older magpie kept by the name is still drawn, `trayPick`, and listed in Settings as its own ticked row until unticked; kept with the fingerprint's, the card is drawn once); an entry an older magpie kept by the name, `provider.QuotaCardWas`/`trayCardWas` in `plugins/usage/page.js`, still hides the card, and the next hide or Unhide writes it as the fingerprint's; `TestQuotaHideKeyIsTheKeysFingerprint`, `TestTrayKeyCellIsTheKeysFingerprint`, `usage-key-card-hide.test.cjs`) in `settings.UsageCardsHidden` through the same `POST /api/usage/arrange` (`cardsHidden`), and kept by the Settings save. `overviewCards` leaves them out before `keyCards`, so routing, caps, the counting and the Accounts list never hear of it; the tray panel's Allowances tab, the menu bar's cells, tooltip and Windows' tray figure (`trayShown`), and `magpie tui`'s Usage page leave it out too (above, and `provider.ShownQuotas`). A cell naming an account takes its card the Overview still shows (its balance with its plan hidden); a cell following the account in use is left empty while that account's card is hidden, rather than moving to another. `settings.TrayUsages` keeps the cell, so it comes back with the card, and `POST /api/usage/arrange` wakes the menu bar (`onTrayUsage`) when `cardsHidden` or `windowsHidden` is sent, with no restart. See `TestTrayLeavesOutWhatTheOverviewHides` and `TestUsageArrangeWakesTheMenuBar`. Such a card's menu offers *Show in Overview*, not Hide again, since the "{n} hidden" line leaves it out while it shows. A "{n} hidden" line under the cards (`#quotaHid`, `renderQuotaHid`) opens them, each with *Unhide*, and *Show all* from two. The line is drawn in `--muted`, not `--faint`, so it can be read and found (3:1 or more), and while any are hidden every card's menu ends with *Show {n} Hidden*, which opens the line with the keyboard on it and brings it into sight on the menu's click (`openHidden`; yuu003348 on Discord found no way back). See `TestUsageArrangeCardsHidden`, `usage-cards-hide.test.cjs`, `usage-card-more.test.cjs` and `usage-hidden-way-back.test.cjs`.
 - A provider with no balance or plan to read still has a card on Usage › Overview (Puremilk_chun on X: a Qwen (China) pay-as-you-go DashScope key had none, beside DeepSeek's balance, and no switch for it). `/api/usage` carries `providers`, the period's calls summed by the provider set up for them (`providerGroups` in [`usageapi.go`](../../internal/usageapi/usageapi.go); only providers set up now, switched on and shown, with a call in the period). `spendCards` in `plugins/usage/page.js` gives each one that has no card in `/api/usage/quotas` a card of its own (`withSpendCards`, taken by `renderQuotas`, `hiddenQuotas` and the table): its cost as the lead figure, as a balance is laid out (`spendRow`), then its calls and tokens; where no price is known its request count leads. No balance, window or track is drawn for it. It hides and comes back as any card does, under the kind `spend` (`qwen|spend`), and the table's row says `$0.013 · 3 calls` (`spendText` in `quotatable.js`). `renderUsage` draws the cards again when the summary's providers change (`redrawSpendCards`). See `TestSummarySumsCallsByProvider` and `usage-spend-card.test.cjs`.
 - A card can be shown inside another provider's on Usage › Overview (FrankYa25198244 on X, after quota groups: a relay's quota source kept as a custom provider of its own, wanted on the card of the provider it pays for). The card's menu has *Merge into…* (not on a card that holds others, a spend card or one account's part), which picks the provider in the shared provider combobox (`pickBound`, `provCombo`): every provider magpie has, from the Providers page's list or the one read in the background since the start (`knownProviders`), and every card's. It is kept in `settings.UsageBound` (from's provider id to the one whose card takes it) through `POST /api/usage/arrange` (`bound: {from, to}`; `to` empty takes it off; `bindUsage` refuses a provider bound to itself, to one bound on, or one with others bound to it), kept by the Settings save and synced with the settings, trimmed and with the empty or self pairs dropped on load (`usageBound` in settings.go). It is display only: routing, keys, holds, alerts, quota history, the table, the tray panel, the menu bar and `magpie tui` keep each provider apart. `boundCards` (page.js) runs after `byUsageOrder` in `renderQuotas`: the source's cards go into the provider's, each source in a box of its own (`.subscription-bound`, `drawBound`) with its name, plan, rows, resets and curve drawn as on its own card, folded with the card; a provider with no card of its own gets one made where its first source stood (`made`), whose Hide hides the sources' cards. One level only, so a binding whose target is bound on, or a provider magpie no longer has, shows the source on its own. A target hidden hides its sources with it. The card then ends with what magpie counted of its provider in the period (`spendRow` of `usage.providers`; *Requests 0* with none), which a range picked draws again; the range no longer reads the allowances again when they are in (`loadUsage(false, true)`), since they follow each provider's own cycle. A source's box has its own menu (right-click or long press): *Show on its own* and *Hide from Overview*; the card's ⋯ lists *Show {name} on its own* for each. See `TestUsageArrangeBound`, `TestUsageBoundKept` and `quota-bind.test.cjs`.
 - A balance that one of the card's windows already tells as its left is not drawn apart (FrankYa25198244 on X: a relay's balance and its curve beside its monthly quota group, whose left was the same $87.50). `balanceRepeated` (page.js) matches a single-amount balance against each window's `limit − amount`, or a wallet window's `balance`, at the balance's shown decimals and in its currency when both name one; a scaled figure ("1.2K credits"), several amounts (`balanceParts`) or a failed read never match. `keyCards` drops such a balance, its split and its curve from the card as drawn (`withoutRepeat`, keeping `repeats` for `cardHideKind`), so the Overview, the tray panel and the table draw the windows alone; `boundCards` does the same for a provider's balance that a source bound into its card tells as a group's left, unless the provider has several keys whose sum needs it. The Agents page's account line draws its balance through `aqBalance` (page.js), which asks `balanceRepeated` too, and `magpie tui` asks `provider.BalanceRepeated`, the same rule. Display only: routing, the Providers rows' balance, alerts and the balance history read it as before. A balance that is other money (a ChatGPT account's credits, ClinePass, Command Code, Devin, OpenDesign, SenseNova beside their plan's limits) matches no window and keeps its row and curve. See `TestBalanceRepeated`, `TestQuotaLinesBalanceOnce` and `balance-repeated.test.cjs`.

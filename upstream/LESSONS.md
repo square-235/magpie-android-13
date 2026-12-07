@@ -513,7 +513,14 @@ variable of its own.**
 - #2949 (TestHeldClock) and #4360 (testenv.Zone's cleanup) are the same
   race and still open. testenv.Zone waits for its own stand-ins only, not
   for whatever another test left running.
-- Seen 1× (2026-11-12).
+- 12-07: 4a49c29217 added TestHistoryDaysInTheZoneSet to internal/gateway
+  with testenv.Zone, where a request's narrowWhenRead waits up to a
+  minute after its test. It went red under -race on ubuntu CI at
+  c68b6cfa4d against one an earlier test left. 5216611303 waits on
+  `narrowing` first, red with a leftover reader injected and green with
+  the wait; the history code still reads time.Local, so the next
+  leftover reader races it again.
+- Seen 2× (2026-11-12, 2026-12-07).
 
 **Work added to a path every request or poll takes is costed at that
 rate and at its largest input** is in the code standards since 12-02. See
@@ -687,8 +694,14 @@ fail on before it lands.**
   322s and nothing else; three runs after it with the log kept were
   ok, so a red in that package has no name. A verification script
   writes each run to its own log file before it greps anything.
-- Seen 4× (2026-10-17, 2026-10-28, 2026-11-18, 2026-12-02); moved to
-  the code standards.
+- 12-07: the review again. Checking 830df8b205's diagnostic on mote, a
+  focused internal/gateway run went through `| tail -3`, said FAIL at
+  72s and nothing else. Six runs after it with whole logs were ok, so
+  the commit body says one red is unnamed. The rule was known and the
+  pipe was typed anyway: a run that verifies a change writes its log
+  with `>|` to a file first, every time, not only for the full suite.
+- Seen 5× (2026-10-17, 2026-10-28, 2026-11-18, 2026-12-02,
+  2026-12-07); moved to the code standards.
 
 **A red only CI's OS shows is probed on CI's runners, with the
 suspect switched on and off, not rerun.** Start from what changed in
@@ -911,6 +924,24 @@ too.**
 
 ## Concurrency and tests
 
+**Randomness added to a timing decision is a variable a test can set, and
+the tests run each order it can pick.**
+- 1e01bcfa52 (12-07) spread each overload rest ±20% at random, so two
+  rested members could come back in either order. Its record ran the
+  related tests -count=3. TestGroupWaitsOutEveryMemberOverloaded was red
+  about 18% of the time, so three greens in a row came about half the
+  time. CI went red at cd85c27616 (#9367).
+- The less common order was a real gap: b came back first and was asked
+  again. a was then the last one left with its rest not over, and the
+  agent got 529 while a was back a moment later, inside the group's 60s
+  patience. 83254cd945 asks such a member in a round of its own, and
+  `overloadJitter` lets TestGroupAsksAMemberBackAfterTheRound run both
+  orders. The b-first case is red 10 of 10 on the old code.
+- When a change adds rand to a path, list the orders or values it can
+  produce, and test each one with the randomness set by the test.
+  -count=N on a random path only shows that a common outcome passed.
+- Seen 1× (2026-12-07).
+
 **A check and what it counts are one step, and a reading counts what it
 had when it was taken, not when it is looked at.**
 - #6958: TestCapHoldsUnderParallelSessions went red on ubuntu CI at 93%
@@ -1060,6 +1091,18 @@ that counts the page's requests, before it lands.**
   (`posts.push`, `'write'`, `startsWith("/api/settings/")`) and run them
   all. A route the page calls on every draw also costs a request per
   draw; ask it only while what it fills can show (#6781).
+
+**A new row in a list the page draws runs every GUI file that names
+the row it goes beside.**
+- e5017451cb (12-07) put context-mode in the Library sidebar after
+  billion-context, and ran library-groups, library-sections,
+  library-ctxmode and six more in both engines. library-loading lists
+  the strip and stopped at billion-context; icon-text-align measures
+  every glyph beside words, and the new mark sat 0.25px low. Both were
+  red in both engines for about five hours, until 7f4147a6e1.
+- `grep -ln billion-context internal/gui/tests` finds library-loading.
+  A new glyph beside words also runs icon-text-align.
+- Seen 1× (2026-12-07).
 - When a cause is suspected for many reds, measure its share (the same
   files with and without it) before saying so on the issue. The
   page-away beacon was first named on #6709 as the likely cause; with
@@ -1172,7 +1215,12 @@ test of the path the change reaches, not the change's own words.**
   ubuntu and macOS until 75e3fe1132.
 - A CSS, JS or fixture change still runs `go test ./internal/gui`: its
   Go tests read the assets. A new process call runs internal/proc.
-- Seen 1× (2026-12-06).
+- 12-07: the same test the next day. 3c91ae8a74 made Bring in sticky at
+  a menu's foot in --card, ran its new GUI file in both engines and
+  five languages, and broke TestWallOverlaysStayOpaque on ubuntu and
+  macOS 2/3 at ede028ae3c (fixed in 4c8d27218a). A page of GUI runs is
+  not `go test ./internal/gui`, which took 206s on mote.
+- Seen 2× (2026-12-06, 2026-12-07).
 
 **A fix that adds an exception to a rule tests the rule still holds
 where the exception doesn't apply, and updates the doc that states it.**
@@ -1387,6 +1435,38 @@ cause:
     in the page doesn't hide it from Playwright, so the fix is one
     shared filter or the app not causing it (#9155). Before adding a
     filter to one test, grep how many already have it.
+  - 12-06: the same in Go. internal/gateway's "TempDir RemoveAll
+    cleanup: directory not empty" red has five open issues, one per
+    test, each "passes alone": #4989 (11-03), #7603, #9243, #9255 and
+    #9282 (macOS CI at 184df3bad6). One was fixed for its own test
+    (#4989's held report); the writer behind the others is still
+    unnamed. A cleanup red of this kind is fixed by naming the writer:
+    have the test's folder dump what is left and every goroutine's
+    stack when it can't be removed, then fix the writer.
+  - 12-07: a sixth test, TestStandaloneChatOrdering, on ubuntu CI at
+    08a0c64c4a, a day after #9282 named the next step and was let go.
+    830df8b205 takes it: setup's folders come from `leftDir`, which on a
+    failed removal lists what is left with its age and the stacks in
+    magpie code. The next red of this class is read for the writer, not
+    filed as a seventh issue.
+  - 12-07, an hour later: the same red outside internal/gateway, in a
+    test added that day. 14f92b070f's
+    TestPluggedStartupMagpiePickKeepsWhatUserHad/sync went red on macOS
+    CI at e4ccb3367d, and its own run record had internal/agent pass
+    once. The helper sat in one package's _test.go, so the new test
+    couldn't use it. d92e411644 moved it to `testenv.TempDir`; #9318
+    holds the red until it names its writer. A test that gives a fake
+    HOME to code that syncs or writes in the background takes its
+    folder from `testenv.TempDir`, not `t.TempDir`.
+  - 12-07, its first catch, at ffc2714e45 on ubuntu CI
+    (TestPluggedStartupMagpiePickNoneHad): `.config/magpie/plugin-icons.json
+    written 154µs before`, with `provider.pluginOwnIcon`'s goroutine in
+    an http2 round trip. The Yi Agent fixture, copied from the real
+    plugin, gives an https icon, and loading it fetched that icon
+    through usemagpie.ai's icon proxy in the background: a test reaching
+    the network, and writing after it ended. Taken on #9318. A fixture
+    copied from a real plugin carries its real URLs; a test package that
+    loads plugins stubs the fetches loading them starts.
   - 10-28: the same on a third day. JoeyWu-tech posted a patch for
     #3568 (TestHandedOverGatewayFinishesItsStream, a real handover drop)
     on 10-25, with a reproduction and red-on-old tests. Nobody ported it
