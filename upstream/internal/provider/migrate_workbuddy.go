@@ -16,7 +16,7 @@ func init() {
 	for _, w := range []*wbSite{wbCN, wbAI} {
 		movers[w.id] = &mover{
 			pkg:    "@magpie-community/opencode-workbuddy-auth",
-			min:    "0.2.55", // 0.2.55: a conversation goes on after magpie restarts in the bytes WorkBuddy cached: the salt its X-Conversation-ID is made with, and the system prompts sent moved or with a comma, are kept on disk instead of per run (unscientific-9 on Discord, 387,584 cached tokens before an update and 640 after; plugins#2102); the reasons for earlier mins are in this line's git history
+			min:    "0.2.58", // 0.2.58: glm-5.4 and other models /v3/config says take images get them (plugins#2108); 0.2.57 reads usage.jsonl once for every account, so many accounts no longer take magpie-bun past 2.5GB (plugins#2114); the reasons for earlier mins are in this line's git history
 			agents: []string{w.id},
 			out: func() ([]Moving, error) {
 				var out []Moving

@@ -1356,6 +1356,24 @@ func GroupHasNative(id string, api Protocol) bool {
 	})
 }
 
+// GroupDropsOutputCap says whether a member found now drops the reply
+// limit the client named (Provider.DropsOutputCap), kept as
+// GroupHasNative's answer is.
+func GroupDropsOutputCap(id string) bool {
+	return keptOf("group uncapped "+id, func() bool {
+		_, ms, ok := GroupFinder()(id)
+		if !ok {
+			return false
+		}
+		for _, m := range ms {
+			if m.Provider.DropsOutputCap() {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // GroupHasPlugin says whether a ready member is served by the plugin's
 // provider, whatever magpie names it. Like GroupHasNative, the answer is
 // kept while the files stay the same, so agent drift polls find no members
@@ -1840,6 +1858,59 @@ func Unpicked(id string) (pid string, ok bool) {
 	return p.ID, true
 }
 
+// Unticked reports whether id, a model as a request names it
+// ("provider/model" or a bare id), is one its provider lists and the user
+// left unticked in that provider's model list, and which provider and
+// model: the provider has picks (Models), its list has the model, and the
+// catalog doesn't serve it (unpicked). The gateway refuses such a request
+// on every route that holds a conversation, as it leaves the model out of
+// groups and fallbacks (ResolveRoute). JackyFill on X: a Claude account
+// with four models ticked, a remote magpie shown those four, and a request
+// from Claude Code for a fifth was sent to the account all the same.
+//
+// Not unticked: a routing group; a provider with no picks, whose list is
+// the vendor's (Best in family and Free only are filters, not the user's
+// boxes, and a request may name a model they leave out); a model the
+// provider's list doesn't have, which the user never had a box for
+// (#2642); a decision model; and one of another kind than chat (an image,
+// video, embedding, speech or transcription model), whose picks are kept
+// apart from the chat models'.
+func Unticked(id string) (Provider, string, bool) {
+	id = ThroughSelf(strings.TrimSuffix(strings.TrimSpace(id), "[1m]"))
+	if id == "" || IsGroupRef(id) {
+		return Provider{}, "", false
+	}
+	if _, ok := GroupFor(id); ok {
+		return Provider{}, "", false
+	}
+	entries := providerEntries()
+	p, m, ok := resolveIn(entries, id)
+	if !ok || len(p.Models) == 0 {
+		return Provider{}, "", false
+	}
+	find := func(pid, model string) int {
+		for i := range entries {
+			if entries[i].Provider.ID == pid && entries[i].Model == model {
+				return i
+			}
+		}
+		return -1
+	}
+	if unpicked(find, p, m) {
+		m = listedSpelling(entries, p.ID, m)
+	}
+	if !unpicked(find, p, m) {
+		return Provider{}, "", false
+	}
+	if !slices.ContainsFunc(p.Available(), func(l catalog.Model) bool { return strings.EqualFold(l.ID, m) }) {
+		return Provider{}, "", false // no box for it in the editor
+	}
+	if p.ModelKind(m) != "" || MakesOnly(p, m, nil) != "" {
+		return Provider{}, "", false // picked apart from the chat models
+	}
+	return p, m, true
+}
+
 // groupEntries are the catalog's groups: each with a member ready, named
 // as the user named it, answering for its first member when an agent asks
 // what the model can do, and reasoning when any member does — a member
@@ -2226,12 +2297,19 @@ func CleanNote(s string) string {
 
 // SaveGroup adds or replaces a group of the user's. Changing one magpie
 // found makes it the user's.
-func SaveGroup(g Group) error {
+func SaveGroup(g Group) error { return saveGroup(g, false) }
+
+// saveGroup is SaveGroup; whole is a caller that sends every field of the
+// group (RestoreGroup's version), so what it leaves unset is unset: no
+// masking word follows Settings, no Keys binds it to no gateway key and
+// no Placed keeps its members' own order, rather than each kept from the
+// group saved.
+func saveGroup(g Group, whole bool) error {
 	f, err := read()
 	if err != nil {
 		return err
 	}
-	if g, err = cleanGroup(g, f); err != nil {
+	if g, err = cleanGroup(g, f, whole); err != nil {
 		return err
 	}
 	g.Disabled = false
@@ -2259,12 +2337,13 @@ func CheckGroup(g Group) (Group, error) {
 	if err != nil {
 		return Group{}, err
 	}
-	return cleanGroup(g, f)
+	return cleanGroup(g, f, false)
 }
 
 // cleanGroup is g as it is kept beside f's groups: its lists cleaned, its
-// members, rules and classifier checked. f is read, not changed.
-func cleanGroup(g Group, f file) (Group, error) {
+// members, rules and classifier checked. f is read, not changed. whole
+// is saveGroup's: nothing g leaves unset is filled in from f's.
+func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	g = g.own() // cleaned below in place: the caller's lists stay as they were
 	g.canonicalRefs()
 	g.ID = strings.ToLower(strings.TrimSpace(g.ID))
@@ -2327,7 +2406,7 @@ func cleanGroup(g Group, f file) (Group, error) {
 	// models named go in the order the caller names them, so one added
 	// to a group as read (models+=, the TUI) goes after those named
 	before := g.Placed
-	if len(before) == 0 {
+	if len(before) == 0 && !whole {
 		if i := slices.IndexFunc(f.Groups, func(x Group) bool { return x.ID == g.ID }); i >= 0 {
 			before = f.Groups[i].Placed
 		}
@@ -2359,7 +2438,9 @@ func cleanGroup(g Group, f file) (Group, error) {
 	}
 	switch g.Redact {
 	case "":
-		g.Redact = redactWas // a caller that doesn't know of it
+		if !whole {
+			g.Redact = redactWas // a caller that doesn't know of it
+		}
 	case RedactOn, RedactOff:
 	default:
 		g.Redact = "" // RedactFollow, or a word it doesn't know
@@ -2368,7 +2449,7 @@ func cleanGroup(g Group, f file) (Group, error) {
 		g.Former = slices.Clone(formerWas) // a caller that doesn't know of them
 	}
 	g.Former = slices.DeleteFunc(cleanList(g.Former), func(id string) bool { return id == g.ID })
-	if g.Keys == nil {
+	if g.Keys == nil && !whole {
 		g.Keys = slices.Clone(keysWas) // a caller that doesn't know of them
 	} else if g.Keys, err = cleanGroupKeys(g.Keys); err != nil {
 		return Group{}, err
