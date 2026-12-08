@@ -1131,11 +1131,12 @@ function routingPage(part) {
   // order group said its later members, whose allowance isn't known, went
   // after the first because the first's was
   function weighedWith(r, x) {
-    const via = (y) => (y.via || []).join(">");
     const whole = wholeMembers(r, x);
-    return r.order.filter((y) => !!y.fallback === !!x.fallback && via(y) === via(x)
-      && (!(x.fallback || whole) || (y.provider === x.provider && y.model === x.model && (y.fixed || "") === (x.fixed || "") && !!y.fast === !!x.fast)));
+    return r.order.filter((y) => !!y.fallback === !!x.fallback && viaKey(y) === viaKey(x) && (!(x.fallback || whole) || oneMember(x, y)));
   }
+  const viaKey = (y) => (y.via || []).join(">");
+  // oneMember: y is of x's member of its group, in the same place
+  const oneMember = (x, y) => viaKey(y) === viaKey(x) && y.provider === x.provider && y.model === x.model && (y.fixed || "") === (x.fixed || "") && !!y.fast === !!x.fast;
 
   // walletWhy: f, a prepaid wallet, goes before the next of its
   // provider's in its unit as it has more left (routes.byLeft, #3950)
@@ -1335,13 +1336,19 @@ function routingPage(part) {
   // "expires", not "kept": a new conversation goes there too, and "kept"
   // read as every conversation stuck to one account (YsiCing on X: three
   // Codex accounts, two at 0% "conversation kept on another").
+  // "own" when its provider, routed its own way in the group (the
+  // gateway's ownRouting), put the first, an account of its own, ahead
+  // (#9388, Kevin8 on Discord: WorkBuddy on Least used first in a group
+  // on Free quota by expiry, the account that expired first said nothing)
   function behindWhy(r, w) {
     // the row's own seat: two members on one account (a model each) are
     // two rows of one id
     const f = r.order[0], x = r.order.find((y) => seat(y) === seat(w)) || r.order.find((y) => y.id === w.id);
-    if (!f || !x || x === f || f.rest || f.fallback || x.fallback || x.routing || !x.known || group(x) !== "fine") return null;
-    if (!weighedWith(r, x).includes(f) || memberSplit(r, f, x)) return null;
+    if (!f || !x || x === f || f.rest || f.fallback || x.fallback) return null;
     const kept = ["session", "turn", "cache"].includes(r.affinity?.why) ? "kept" : null;
+    if (r.group && x.routing && x.routing !== placeRouting(r, x) && oneMember(x, f)) return r.sealedTask ? kept : kept || "own";
+    if (x.routing || !x.known || group(x) !== "fine") return null;
+    if (!weighedWith(r, x).includes(f) || memberSplit(r, f, x)) return null;
     if (r.sealedTask || ruleWhy(r, true) || f.learns || !f.known || group(f) !== "fine" || f.useFirst && !x.useFirst) return kept;
     const { c, k, lapse } = cmpRenews(f, x);
     return c >= 0 ? kept : lapse || expiresAt(f, k) ? "expires" : "sooner";
@@ -2293,7 +2300,14 @@ function routingPage(part) {
   let day = "", days = [], past = [], pastCut = false; // a kept day looked at ("" for live), the days kept, its routes
   let tallies = null; // today's counts per account or key, from the history read (#3351); live only
   const src = () => rp ? rp.routes : routes; // the routes the stage plays from
-  const LINGER = 12e3;      // how long an agent's last request stays on the stage
+  // LINGER is how long an agent's last request on a route stays on the
+  // stage once it ends. Agents send the next request of a turn as soon as
+  // its tools have run: over a week of one machine's 21k model calls, the
+  // gap from one request's end to the same agent's next on the same model
+  // was under 1s for 37%, under 5s for 57% and under 12s for 65%, against
+  // 72% under a minute; past 12s the gaps are thin (a long tool run, or
+  // the person's own turn), so a route idle longer is no longer in use
+  const LINGER = 12e3;
   let gen = 0, trips = [], waiters = [];
   // a dot let go at an account waits there while it answers (held: it
   // fades, slowTick), and between flights a dot waits where the last one
@@ -3066,14 +3080,22 @@ function routingPage(part) {
   }
 
   // staged: the routes the stage shows — a picked one alone; else those
-  // playing, and each agent's latest while it lingers, a few agents at most
+  // playing, and each agent's latest on each route (wayOf) while it
+  // lingers, a few agents at most. Each route, not only the agent's
+  // newest: an agent on two groups at once (its main model and a small
+  // one) had the group whose reply ended first leave the stage at once,
+  // its request no longer playing nor the agent's newest, and come back
+  // with its next request a second later, dozens of times in half an
+  // hour (chen on Discord). Now it stays LINGER after its last request
+  // ends, as an agent's last route always did.
   function staged() {
     if (pinned) return [pinned];
     if (day && !rp) return [];
     const n = now(), last = new Map(), map = src();
     const rs = [...map.values()].filter(matchesPurpose).sort((a, b) => a.id - b.id);
-    for (const r of rs) last.set(srcOf(r), r);
-    const out = rs.filter((r) => playing.has(r.id) || (last.get(srcOf(r)) === r && (!r.done || at(r.time) + (r.ms || 0) > n - LINGER)));
+    const lastKey = (r) => srcOf(r) + "\u0005" + wayOf(r);
+    for (const r of rs) last.set(lastKey(r), r);
+    const out = rs.filter((r) => playing.has(r.id) || (last.get(lastKey(r)) === r && (!r.done || at(r.time) + (r.ms || 0) > n - LINGER)));
     const c = cur && map.get(cur.id);
     if (c && !out.includes(c)) out.push(c);
     const ags = [...new Set(out.map(srcOf))].slice(-4);
@@ -3627,16 +3649,21 @@ function routingPage(part) {
     if (what.childElementCount !== 2 || what.firstChild.textContent !== name || what.lastChild.textContent !== tail) what.replaceChildren(el("b", "", name), el("span", "", tail));
     // keys that read their own windows are weighed as accounts are
     setText(mode, none ? noneWhy(r) : lone ? t(LONE) : g && routing === "order" ? t(GROUP_ORDER) : g && routing === "weight" ? t(GROUP_WEIGHT) : t(!routing && f?.kind === "key" && !r.order.some((x) => x.known) && !g ? KEYS_SMART : m[1]));
-    holdMode(r);
+    holdMode();
   }
-  // holdMode keeps the line under the head, live, as tall as the last
-  // few requests told it, as holdStory does the story: it sits over the
-  // list, so a request picked whose line is shorter (one nothing took
-  // says so in a line, where one account on gave three) pulled the list
-  // up under the reader's click. A layout is read only when the line's
-  // words or the width change, not on each second's telling (#3164)
+  // holdMode keeps the line under the head, live, as tall as the tallest
+  // of the lines it said in the last minute: it sits over the list, so a
+  // request picked whose line is shorter (one nothing took says so in a
+  // line, where one account on gave three) pulled the list up under the
+  // reader's click. Held by the words and when they were last said, not
+  // by the last few requests: with several providers and groups the line
+  // takes turns between one line and three, and the last three alone let
+  // it shrink and grow again, moving the whole stage 36px each time
+  // (unscientific-9 on Discord: the page jumped up and down). A layout is
+  // read only when new words or a new width come (#3164)
+  const MODE_HELD = 6e4;
   let modeHold = { key: "", told: new Map() };
-  function holdMode(r) {
+  function holdMode() {
     const w = storyW;
     if (rp || day || !w) {
       if (mode.style.minHeight) mode.style.minHeight = "";
@@ -3645,15 +3672,19 @@ function routingPage(part) {
     }
     const key = JSON.stringify([w, document.documentElement.lang]);
     if (key !== modeHold.key) modeHold = { key, told: new Map() };
-    if (modeHold.told.get(r.id)?.[0] !== mode.textContent) {
+    const at = performance.now();
+    let own = modeHold.told.get(mode.textContent);
+    if (!own) {
       mode.style.minHeight = "";
-      modeHold.told.set(r.id, [mode.textContent, mode.getBoundingClientRect().height]);
-      const ids = [...modeHold.told.keys()].sort((x, y) => y - x);
-      for (const id of ids.slice(3)) if (id !== r.id) modeHold.told.delete(id);
+      modeHold.told.set(mode.textContent, own = [mode.getBoundingClientRect().height, at]);
     }
-    const own = modeHold.told.get(r.id)[1];
-    const held = Math.max(...[...modeHold.told.values()].map((h) => h[1]));
-    const min = held > own ? held + "px" : "";
+    own[1] = at;
+    let held = 0;
+    for (const [words, h] of modeHold.told) {
+      if (at - h[1] > MODE_HELD) modeHold.told.delete(words);
+      else held = Math.max(held, h[0]);
+    }
+    const min = held > own[0] ? held + "px" : "";
     if (mode.style.minHeight !== min) mode.style.minHeight = min;
   }
   // goTo makes what names a routing a way to where it is set: a provider's
@@ -3863,6 +3894,7 @@ function routingPage(part) {
           : b === "sooner" && soon ? quota(f, "{n} used · renews in {d} · one renewing sooner goes first", "{n} left · renews in {d} · one renewing sooner goes first", { d: dur(soon - n) })
           : b === "expires" && soon ? quota(f, "{n} used · renews in {d} · one whose credits expire sooner goes first", "{n} left · renews in {d} · one whose credits expire sooner goes first", { d: dur(soon - n) })
           : b === "sooner" ? quota(f, "{n} used · one renewing sooner goes first", "{n} left · one renewing sooner goes first")
+          : b === "own" ? quota(f, "{n} used · behind by its provider's own routing ({mode})", "{n} left · behind by its provider's own routing ({mode})", { mode: t(modeOf(w.routing)[0]) })
           : soon ? quota(f, "{n} used · renews in {d}", "{n} left · renews in {d}", { d: dur(soon - n) }) : quota(f, "{n} used", "{n} left");
       } else if (w.kind === "account") s = (!day && (winParts(w, card)[0]?.line || cardBalance(w) && t("{n} left", { n: cardBalance(w) }))) || (!day && cardError(w) ? t("Allowance unavailable — hover for why") : t("what's left not known yet"));
       // another computer's magpie not weighed here: its card as the Usage
@@ -6687,12 +6719,13 @@ function routingPage(part) {
     + '<path class="bar" d="M-14.6 -5.6C-15.4 -10.4 -13.8 -14.4 -10.4 -17.2"/></g>'
     + "</g></g>";
 
-  // A magpie flies only while there is room in the sky and the reader
-  // isn't scrolling: with dozens of requests under way, each one's magpie
-  // beat its wings in every frame, and scrolling through the accounts the
-  // page stuttered and flashed (@shittosurunano on X: 喜鹊飞出的时候 页面
-  // 来回闪烁). The request's dot still flies its whole way, so every one is
-  // seen going and coming back; only the magpie carrying it is left out.
+  // A magpie made while the reader scrolls is tucked away (not drawn, its
+  // wings still) until the scroll stops, then flies on with its dot: with
+  // dozens of requests under way, each one's magpie beat its wings in
+  // every frame, and scrolling through the accounts the page stuttered
+  // and flashed (@shittosurunano on X: 喜鹊飞出的时候 页面来回闪烁). Left
+  // out instead, two in three requests made while scrolling never got a
+  // magpie at all (unscientific-9 on Discord: 发出了请求但是没有喜鹊飞出).
   // With the sky full, the newest request's magpie flies all the same,
   // and the one longest in the air lets go of its dot and flies off: left
   // out, the newest went without, and with requests coming every 90ms
@@ -6700,18 +6733,28 @@ function routingPage(part) {
   // One flying off has let go: it isn't counted.
   const ALOFT = 8, SCROLLED = 300;
   const aloft = new Set(); // the magpies carrying, the oldest first
+  let untuckAt = 0;
   function bird(kind) {
-    if (!shown() || performance.now() - scrollAt < SCROLLED) return null;
+    if (!shown()) return null;
     for (const b of aloft) if (!b.isConnected) aloft.delete(b);
     if (aloft.size >= ALOFT) away(aloft.values().next().value, true);
     const g = document.createElementNS(NS, "g");
     // with motion reduced the magpie doesn't fly or beat its wings: it fades
     // in where the dot is put and fades out (routing.css .calm)
-    g.setAttribute("class", "rt-flier " + kind + (still() ? " calm" : ""));
+    const tucked = performance.now() - scrollAt < SCROLLED;
+    g.setAttribute("class", "rt-flier " + kind + (still() ? " calm" : "") + (tucked ? " tucked" : ""));
     g.innerHTML = FLIER;
     sky.appendChild(g);
     aloft.add(g);
+    if (tucked && !untuckAt) untuckAt = setTimeout(untuck, SCROLLED);
     return g;
+  }
+  // untuck: the scroll over, the magpies made during it are drawn
+  function untuck() {
+    const left = SCROLLED - (performance.now() - scrollAt);
+    if (left > 0) { untuckAt = setTimeout(untuck, left); return; }
+    untuckAt = 0;
+    for (const b of aloft) b.classList.remove("tucked");
   }
   // off it goes, up and away, once it has let go of the dot
   // (now: making room for a newer one, it goes at once)
@@ -7821,7 +7864,7 @@ function routingPage(part) {
       .map(([id, m]) => [id, Object.fromEntries(Object.entries(m).filter(([a, b]) => words.includes(a) && words.includes(b)))]));
     const group = (g) => ({ ...g, id: String(g.id ?? ""), name: typeof g.name === "string" && g.name ? g.name : String(g.id ?? ""),
       members: ids(g.members), memberInfo: objs(g.memberInfo), holds: ids(g.holds), offers: ids(g.offers), shared: ids(g.shared), patterns: objs(g.patterns),
-      match: opt(g.match, ids), matched: opt(g.matched, ids), off: opt(g.off, ids), fast: opt(g.fast, ids), ultra: opt(g.ultra, ids), levels: opt(g.levels, ids), weights: opt(g.weights, weightsOf), effortMaps: opt(g.effortMaps, effortMapsOf), keys: opt(g.keys, ids),
+      match: opt(g.match, ids), matched: opt(g.matched, ids), off: opt(g.off, ids), fast: opt(g.fast, ids), ultra: opt(g.ultra, ids), standard: opt(g.standard, ids), levels: opt(g.levels, ids), weights: opt(g.weights, weightsOf), effortMaps: opt(g.effortMaps, effortMapsOf), keys: opt(g.keys, ids),
       rules: opt(g.rules, (rs) => objs(rs).map((r) => ({ ...r, agents: opt(r.agents, ids), folders: opt(r.folders, ids), exceptFolders: opt(r.exceptFolders, ids), where: opt(r.where, objs) }))) });
     const refs = (v) => objs(v).filter((m) => typeof m.id === "string");
     return { ...x, groups: objs(x.groups).filter((g) => typeof g.id === "string" && g.id).map(group),
@@ -8015,7 +8058,7 @@ function routingPage(part) {
   const namedOf = (g) => (g.members || []).filter((x) => !(g.matched || []).includes(x));
   // savedOf: a group as groups/save takes it, as it is now: what a change
   // made outside the editor spreads its own over
-  const savedOf = (g) => ({ id: g.id, name: g.name, note: g.note || "", members: namedOf(g), match: g.match || [], routing: g.routing || "", pick: g.pick || "", review: g.review || "", affinity: g.affinity || "", sink: !!g.sink, noSink: !!g.noSink, firstToken: g.firstToken || 0, patience: g.patience || 0, rules: g.rules || [], effort: g.effort || "", classifier: g.classifier || "", classifierMore: g.classifierMore || [], intentSure: g.intentSure ?? null, classifyPrompt: g.classifyPrompt || "", classifyImage: !!g.classifyImage, context: g.context || 0, compact: g.compact || 0, levels: g.levels || [], family: g.family || "", fast: g.fast || [], ultra: g.ultra || [], off: g.off || [], weights: g.weights || {}, effortMaps: g.effortMaps || {}, accounts: g.accounts || [], unlists: !!g.unlists });
+  const savedOf = (g) => ({ id: g.id, name: g.name, note: g.note || "", members: namedOf(g), match: g.match || [], routing: g.routing || "", pick: g.pick || "", review: g.review || "", affinity: g.affinity || "", sink: !!g.sink, noSink: !!g.noSink, firstToken: g.firstToken || 0, patience: g.patience || 0, rules: g.rules || [], effort: g.effort || "", classifier: g.classifier || "", classifierMore: g.classifierMore || [], intentSure: g.intentSure ?? null, classifyPrompt: g.classifyPrompt || "", classifyImage: !!g.classifyImage, context: g.context || 0, compact: g.compact || 0, levels: g.levels || [], family: g.family || "", fast: g.fast || [], ultra: g.ultra || [], speed: g.speed || "", standard: g.standard || [], off: g.off || [], weights: g.weights || {}, effortMaps: g.effortMaps || {}, accounts: g.accounts || [], unlists: !!g.unlists });
   const fixedOf = (id) => subOf(id) ? "" : splitMember(id)[1];
   const fixedWords = (level) => t("{level} reasoning", { level: level.split("+").join(" / ") });
   // a routing group among a group's members: group/<id>
@@ -8032,7 +8075,7 @@ function routingPage(part) {
     return true;
   };
   // editDraftOf: the editor's draft of g as it is now
-  const editDraftOf = (g) => ({ name: g.name, note: g.note || "", members: [...g.members], match: [...(g.match || [])], matched: [...(g.matched || [])], fast: [...(g.fast || [])], ultra: [...(g.ultra || [])], off: [...(g.off || [])], weights: { ...(g.weights || {}) }, effortMaps: Object.fromEntries(Object.entries(g.effortMaps || {}).map(([id, m]) => [id, { ...m }])), accounts: [...(g.accounts || [])], keys: [...(g.keys || [])], redact: g.redact || "", routing: g.routing || "", pick: g.pick || "", review: g.review || "", affinity: g.affinity || "", sink: sinkModeOf(g), unlists: !!g.unlists, firstToken: g.firstToken || 0, patience: g.patience || 0, context: g.context || 0, compact: g.compact || 0, classifier: g.classifier || "", classifierMore: [...(g.classifierMore || [])], intentSure: g.intentSure ?? null, classifyPrompt: g.classifyPrompt || "", classifyImage: !!g.classifyImage, effort: g.effort || "", levels: [...(g.levels || [])], rules: (g.rules || []).map((r) => ({ ...r, ...(r.more?.length ? { more: [...r.more] } : {}), intent: r.intent || "", agents: [...(r.agents || [])], folders: [...(r.folders || [])], exceptFolders: [...(r.exceptFolders || [])], where: (r.where || []).map((c) => ({ ...c })), time: r.time ? { ...r.time, days: [...(r.time.days || [])] } : null })) });
+  const editDraftOf = (g) => ({ name: g.name, note: g.note || "", members: [...g.members], match: [...(g.match || [])], matched: [...(g.matched || [])], fast: [...(g.fast || [])], ultra: [...(g.ultra || [])], speed: g.speed || "", standard: [...(g.standard || [])], off: [...(g.off || [])], weights: { ...(g.weights || {}) }, effortMaps: Object.fromEntries(Object.entries(g.effortMaps || {}).map(([id, m]) => [id, { ...m }])), accounts: [...(g.accounts || [])], keys: [...(g.keys || [])], redact: g.redact || "", routing: g.routing || "", pick: g.pick || "", review: g.review || "", affinity: g.affinity || "", sink: sinkModeOf(g), unlists: !!g.unlists, firstToken: g.firstToken || 0, patience: g.patience || 0, context: g.context || 0, compact: g.compact || 0, classifier: g.classifier || "", classifierMore: [...(g.classifierMore || [])], intentSure: g.intentSure ?? null, classifyPrompt: g.classifyPrompt || "", classifyImage: !!g.classifyImage, effort: g.effort || "", levels: [...(g.levels || [])], rules: (g.rules || []).map((r) => ({ ...r, ...(r.more?.length ? { more: [...r.more] } : {}), intent: r.intent || "", agents: [...(r.agents || [])], folders: [...(r.folders || [])], exceptFolders: [...(r.exceptFolders || [])], where: (r.where || []).map((c) => ({ ...c })), time: r.time ? { ...r.time, days: [...(r.time.days || [])] } : null })) });
   // offIn: the members of a group magpie found whose provider is switched
   // off (XYenon on Discord). magpie keeps them in the group so agents on it
   // aren't moved while one is off (#2671), but the gateway skips them, so a
@@ -8091,13 +8134,16 @@ function routingPage(part) {
   const modelName = (m) => { const tell = tellOf(m); return (m.name || m.id) + (tell ? " · " + tell : ""); };
   const memberName = (id) => { const s = subOf(id), m = modelOf(id), o = !m && offOf(id); return s ? s.name : m ? modelName(m) : o ? o.model : id; };
   const memberNote = (id, g) => { const o = !subOf(id) && !modelOf(id) && offOf(id); return subOf(id) ? t("routing group") : [modelOf(id)?.providerName || o && `${o.name} · ${offShort(o)}`, memberAccount(id)?.name, makesWord(makesOf(id, g)), fixedOf(id) && fixedWords(fixedOf(id))].filter(Boolean).join(" · "); };
-  // a member the group sends in its vendor's fast mode (Group.Fast)
-  const fastIn = (g, id) => !!g?.fast?.includes(id) && !subOf(id);
+  // a member the group sends in its vendor's fast mode: of its own
+  // (Group.Fast), or at the group's speed where its model has one and it
+  // isn't held at the usual (Group.Speed, provider.MemberSpeed)
+  const ownFastIn = (g, id) => !!g?.fast?.includes(id);
+  const fastIn = (g, id) => !subOf(id) && (ownFastIn(g, id) || !!g?.speed && !g.standard?.includes(id) && !!(memberInfoOf(g, id) || modelOf(id))?.canFast);
   // the word for a member's speed where it is said in a line: Ultrafast
   // where the group sends it so and an account offers it (memberJSON.Ultra,
   // as its button in the editor says), else fast (OoopsHh on X: a list
   // card said fast of an Ultrafast member)
-  const speedIn = (g, id) => fastIn(g, id) && t(memberInfoOf(g, id)?.ultra ? "Ultrafast" : "fast");
+  const speedIn = (g, id) => fastIn(g, id) && t((ownFastIn(g, id) ? memberInfoOf(g, id)?.ultra : g.speed === "ultrafast" && (memberInfoOf(g, id) || modelOf(id))?.ultraOK) ? "Ultrafast" : "fast");
   // a member Free first and Cheapest first count as costing nothing: its
   // provider is Free for me, or its vendor serves it free (memberJSON.Free),
   // said whatever the group's routing, so it shows before Free first is
@@ -8289,7 +8335,8 @@ function routingPage(part) {
   // balances alone have no bar
   function memberCards(i) {
     const read = (q) => q.error || q.windows?.length;
-    const of = (list) => list.some(read) ? list.filter((q) => read(q) || q.balance) : [];
+    // an account turned off or paused (off) is none the group can use (蛋仔 on Discord)
+    const of = (list) => list.some(read) ? list.filter((q) => !q.off && (read(q) || q.balance)) : [];
     if (!i.cards) return { key: i.provider, subs: of(quotas.filter((q) => !q.from && q.provider === i.provider)) };
     for (let k = i.cards; k.length > i.provider.length && k.includes("/"); k = k.slice(0, k.lastIndexOf("/"))) {
       const subs = of(quotas.filter((q) => q.from && q.provider === k));
@@ -9581,7 +9628,7 @@ function routingPage(part) {
     return { ...savedOf(of), name: g.name || of.name, members: g.members.filter((x) => !(of.matched || []).includes(x)), placed: g.members,
       routing, pick: routing === "manual" && has(of.pick) ? of.pick : "", review: has(of.review) ? of.review : "", sink: !!of.sink && sinkable(routing),
       rules: g.rules || [], classifier, classifierMore: classifier === (of.classifier || "") ? of.classifierMore || [] : [],
-      fast: (of.fast || []).filter(has), ultra: (of.ultra || []).filter(has), off: (of.off || []).filter(has), weights: keep(g.weights), effortMaps: keep(of.effortMaps) };
+      fast: (of.fast || []).filter(has), ultra: (of.ultra || []).filter(has), standard: (of.standard || []).filter(has), off: (of.off || []).filter(has), weights: keep(g.weights), effortMaps: keep(of.effortMaps) };
   }
   // editSmart: the draft in the editor, to change by hand before it is
   // saved; the box turns into it
@@ -9593,7 +9640,7 @@ function routingPage(part) {
       const b = smartSaved(of, g);
       gSmart = null;
       gSmartFlow = null;
-      gEdit = { id: of.id, was: "", draft: { ...editDraftOf(of), name: b.name, members: [...g.members], routing: b.routing, pick: b.pick, review: b.review, fast: b.fast, ultra: b.ultra, off: b.off, weights: b.weights, effortMaps: b.effortMaps, classifier: b.classifier, classifierMore: [...b.classifierMore], rules: editDraftOf({ ...of, rules: b.rules }).rules } };
+      gEdit = { id: of.id, was: "", draft: { ...editDraftOf(of), name: b.name, members: [...g.members], routing: b.routing, pick: b.pick, review: b.review, fast: b.fast, ultra: b.ultra, standard: b.standard, off: b.off, weights: b.weights, effortMaps: b.effortMaps, classifier: b.classifier, classifierMore: [...b.classifierMore], rules: editDraftOf({ ...of, rules: b.rules }).rules } };
       renderGroups();
       gList.querySelector(".rt-gedit input")?.focus({ preventScroll: true });
       return;
@@ -11811,7 +11858,8 @@ function routingPage(part) {
     // whoever opened it, a draft has what the editor and Add read: a group
     // made from a model (newGroupWith) had no fast, and Add threw on it
     // and did nothing (悠悠哥 on Discord)
-    for (const k of ["members", "match", "matched", "fast", "ultra", "off", "rules", "accounts", "keys"]) if (!Array.isArray(d[k])) d[k] = [];
+    for (const k of ["members", "match", "matched", "fast", "ultra", "standard", "off", "rules", "accounts", "keys"]) if (!Array.isArray(d[k])) d[k] = [];
+    if (typeof d.speed !== "string") d.speed = "";
     if (!d.weights || typeof d.weights !== "object") d.weights = {};
     if (!d.effortMaps || typeof d.effortMaps !== "object") d.effortMaps = {};
     const ed = el("div", "editor rt-gedit");
@@ -12223,6 +12271,7 @@ function routingPage(part) {
             for (const r of d.rules) setUses(r, rUses(r).map((x) => x === from ? to : x));
             d.fast = d.fast.map((x) => x === from ? to : x);
             d.ultra = d.ultra.map((x) => x === from ? to : x);
+            d.standard = d.standard.map((x) => x === from ? to : x);
             d.off = d.off.map((x) => x === from ? to : x);
             if (d.weights[from]) { d.weights[to] = d.weights[from]; delete d.weights[from]; }
             // a map goes with it while it follows the group; one fixed at
@@ -12282,17 +12331,22 @@ function routingPage(part) {
             // "只有标准和快速两档")
             const on = d.fast.includes(id);
             const ultra = on && !!m.ultraOK && d.ultra.includes(id);
-            const fb = el("button", "rt-cond rt-fixed rt-fast" + (on ? " on" : ""), t(ultra ? "Ultrafast" : on ? "Fast" : "Standard speed"));
+            // with a speed of the group's (Group.Speed), one of its own
+            // or held at the usual is its own, as a fixed reasoning is
+            const held = !!d.speed && d.standard.includes(id), follows = !!d.speed && !on && !held;
+            const fb = el("button", "rt-cond rt-fixed rt-fast" + (on || held ? " on" : ""), t(ultra ? "Ultrafast" : on ? "Fast" : follows ? "Group's speed" : "Standard speed"));
             fb.type = "button";
             fb.setAttribute("aria-haspopup", "menu");
             // on a provider the user added (provider.OwnFast, #1615) it is
             // only asked for: magpie can't know the provider serves it
             fb.title = ultra ? t(m.ownFast ? "Asked for service_tier \"ultrafast\" whatever the agent asks, where your provider serves it. One that turns it away is asked without it" : "Sent Ultrafast where the account offers it, and fast where it doesn't, whatever the agent asks")
+              : follows ? t("Sent at the group's speed whatever the agent asks")
               : m.ownFast
               ? (on ? t("Asked for OpenAI's fast mode (service_tier \"priority\") whatever the agent asks: quicker, at a higher price, where your provider serves it. One that turns it away is asked without it") : t("Sent as the agent asks"))
               : (on ? t("Sent in its vendor's fast mode whatever the agent asks: quicker, at a higher price") : t("Sent at its vendor's usual speed"));
             fb.onclick = (ev) => pickFrom(t("Speed"), fb, ev, [
-              { value: "", label: t("Standard speed"), note: t("as the agent asks") },
+              ...(d.speed ? [{ value: "", label: t("Follow the group"), note: t("the group's speed") }, { value: "standard", label: t("Standard speed"), note: t("as the agent asks") }]
+                : [{ value: "", label: t("Standard speed"), note: t("as the agent asks") }]),
               { value: "fast", label: t("Fast"), note: t("quicker, at a higher price") },
               // Ultrafast where an account offers it; else its row, dimmed,
               // says why. Said on Fast's row, it read as Fast turned away
@@ -12302,10 +12356,12 @@ function routingPage(part) {
             ], (next) => {
               d.fast = d.fast.filter((x) => x !== id);
               d.ultra = d.ultra.filter((x) => x !== id);
-              if (next) d.fast = [...d.fast, id];
+              d.standard = d.standard.filter((x) => x !== id);
+              if (next === "standard") d.standard = [...d.standard, id];
+              else if (next) d.fast = [...d.fast, id];
               if (next === "ultra") d.ultra = [...d.ultra, id];
               draw();
-            }, ultra ? "ultra" : on ? "fast" : "");
+            }, ultra ? "ultra" : on ? "fast" : held ? "standard" : "");
             row.append(fb);
           }
           // the one account or key it is sent on (EastonXvii on X: account
@@ -12560,6 +12616,7 @@ function routingPage(part) {
       d.rules = d.rules.filter((r) => { setUses(r, rUses(r).filter((x) => d.members.includes(x))); return !!r.use; });
       d.fast = d.fast.filter((x) => d.members.includes(x));
       d.ultra = d.ultra.filter((x) => d.fast.includes(x));
+      d.standard = d.standard.filter((x) => d.members.includes(x));
       d.off = d.off.filter((x) => d.members.includes(x));
     }
     const pbox = el("div", "fallback rt-pats");
@@ -12605,7 +12662,7 @@ function routingPage(part) {
     // owner: the form was too much at once). Open when one of them is set,
     // or as it was left while this group is being edited
     const advOf = gEdit;
-    const [adv, advIn] = advFold({ cls: "advanced rt-gadv", editor: true, keep: (open) => { advOf.adv = open; }, open: gEdit.adv ?? !!(d.match.length || d.unlists || d.routing || d.sink === "sink" || d.sink === "" || d.firstToken || d.patience || d.context || d.compact || d.affinity || d.review || d.effort || d.classifyPrompt || d.classifyImage || d.levels?.length || d.keys.length || d.redact) });
+    const [adv, advIn] = advFold({ cls: "advanced rt-gadv", editor: true, keep: (open) => { advOf.adv = open; }, open: gEdit.adv ?? !!(d.match.length || d.unlists || d.routing || d.sink === "sink" || d.sink === "" || d.firstToken || d.patience || d.context || d.compact || d.affinity || d.review || d.effort || d.speed || d.classifyPrompt || d.classifyImage || d.levels?.length || d.keys.length || d.redact) });
     advIn.append(el("label", "", t("Patterns")), pw);
     // its models in the lists agents see too, or the group alone (#1783)
     const listHint = el("div", "hint", t(LIST_HINT[d.unlists ? "unlists" : ""])), listW = el("div");
@@ -12623,7 +12680,7 @@ function routingPage(part) {
     const rw = el("div");
     // where requests would go now, by the routing picked (humorce on
     // Discord): the gateway's own plan of the draft, dry (groups/plan)
-    const gPlan = groupPlanBox(() => ({ id: idOf(), name: d.name.trim() || idOf(), members: namedOf(d), placed: d.members, match: d.match, routing: d.routing, pick: d.pick || "", off: d.off.filter((x) => d.members.includes(x)), fast: d.fast.filter((x) => d.members.includes(x)), weights: Object.fromEntries(Object.entries(d.weights).filter(([x, n]) => d.members.includes(x) && n > 1)), accounts: d.accounts.filter((a) => accountPids().includes(a.slice(0, a.indexOf("/")))), rules: d.rules.filter((r) => r.pause && !bareRule(r)) }));
+    const gPlan = groupPlanBox(() => ({ id: idOf(), name: d.name.trim() || idOf(), members: namedOf(d), placed: d.members, match: d.match, routing: d.routing, pick: d.pick || "", off: d.off.filter((x) => d.members.includes(x)), fast: d.fast.filter((x) => d.members.includes(x)), speed: d.speed, standard: d.standard, weights: Object.fromEntries(Object.entries(d.weights).filter(([x, n]) => d.members.includes(x) && n > 1)), accounts: d.accounts.filter((a) => accountPids().includes(a.slice(0, a.indexOf("/")))), rules: d.rules.filter((r) => r.pause && !bareRule(r)) }));
     planSoon = gPlan.soon;
     rw.append(routingSegs(withJS(GROUP_ROUTE_OPTS, d.routing).map(([id, n, js]) => [id, t(n), , js]), d.routing, (v) => { d.routing = v; rHint.textContent = gHint(v); drawFig(); draw(); drawRules(); drawSink(); }), rHint, rFig, gPlan.box);
     rw.append(el("div", "hint", t(GROUP_NEST)));
@@ -13751,6 +13808,17 @@ function routingPage(part) {
     }), chips, lHint);
     drawLevels();
     advIn.append(el("label", "", t("Levels")), lw);
+    // the group's own speed (connor_yang on Discord: a group of GPT models
+    // from several providers was set fast one member at a time), for the
+    // members with a fast mode, as Levels is the group's reasoning: a
+    // member's own speed, or the usual, is set on its row
+    if (d.speed || d.members.some((id) => modelOf(id)?.canFast)) {
+      const sw = el("div", "rt-pickrow");
+      // Ultrafast where an account offers it on one of them
+      const ultraOK = d.speed === "ultrafast" || d.members.some((id) => modelOf(id)?.ultraOK);
+      sw.append(segs([["", t("Agent's")], ["priority", t("Fast")], ...(ultraOK ? [["ultrafast", t("Ultrafast")]] : [])], d.speed, (v) => { d.speed = v; draw(); }));
+      advIn.append(el("label", "", t("Speed")), sw);
+    }
     ed.append(adv);
 
     const bar = el("div", "bar view-foot");
@@ -13808,7 +13876,7 @@ function routingPage(part) {
       if (own && !d.levels.length) return status(t("Pick a level to offer, or leave them to its models"), "warn");
       saveBtn.classList.add("busy");
       // refused, Add can be pressed again (busy, it takes no clicks)
-      groupAction("save", { id: idOf(), from: g?.id, name: d.name.trim() || idOf(), note: (d.note || "").trim(), members: namedOf(d), placed: d.members, match: d.match, routing: d.routing, pick: d.pick || "", review: d.members.length > 1 && d.members.includes(d.review) ? d.review : "", affinity: d.affinity, sink: d.sink === "sink" && sinkable(d.routing), noSink: d.sink === "", firstToken: d.firstToken || 0, patience: d.patience || 0, rules: d.rules, effort: d.effort, classifier: d.rules.some((r) => r.intent) || d.effort === "auto" ? d.classifier : "", classifierMore: d.rules.some((r) => r.intent) || d.effort === "auto" ? d.classifierMore || [] : [], intentSure: d.intentSure ?? null, classifyPrompt: (d.classifyPrompt || "").trim(), classifyImage: !!d.classifyImage, context: d.context || 0, compact: d.compact || 0, levels: own ? d.levels : [], family: g?.family || "", fast: d.fast.filter((x) => d.members.includes(x)), ultra: d.ultra.filter((x) => d.fast.includes(x) && d.members.includes(x)), off: d.off.filter((x) => d.members.includes(x)), weights: Object.fromEntries(Object.entries(d.weights).filter(([x, n]) => d.members.includes(x) && n > 1)), effortMaps: Object.fromEntries(Object.entries(d.effortMaps).filter(([x, m]) => d.members.includes(x) && Object.keys(m).length)), accounts: d.accounts.filter((a) => accountPids().includes(a.slice(0, a.indexOf("/")))), keys: d.keys, redact: d.redact || "follow", unlists: !!d.unlists, template: d.template || "" }, t(g ? "{name} saved" : "{name} added", { name: d.name.trim() || idOf() }))
+      groupAction("save", { id: idOf(), from: g?.id, name: d.name.trim() || idOf(), note: (d.note || "").trim(), members: namedOf(d), placed: d.members, match: d.match, routing: d.routing, pick: d.pick || "", review: d.members.length > 1 && d.members.includes(d.review) ? d.review : "", affinity: d.affinity, sink: d.sink === "sink" && sinkable(d.routing), noSink: d.sink === "", firstToken: d.firstToken || 0, patience: d.patience || 0, rules: d.rules, effort: d.effort, classifier: d.rules.some((r) => r.intent) || d.effort === "auto" ? d.classifier : "", classifierMore: d.rules.some((r) => r.intent) || d.effort === "auto" ? d.classifierMore || [] : [], intentSure: d.intentSure ?? null, classifyPrompt: (d.classifyPrompt || "").trim(), classifyImage: !!d.classifyImage, context: d.context || 0, compact: d.compact || 0, levels: own ? d.levels : [], family: g?.family || "", fast: d.fast.filter((x) => d.members.includes(x)), ultra: d.ultra.filter((x) => d.fast.includes(x) && d.members.includes(x)), speed: d.speed, standard: d.standard.filter((x) => d.members.includes(x) && !d.fast.includes(x)), off: d.off.filter((x) => d.members.includes(x)), weights: Object.fromEntries(Object.entries(d.weights).filter(([x, n]) => d.members.includes(x) && n > 1)), effortMaps: Object.fromEntries(Object.entries(d.effortMaps).filter(([x, m]) => d.members.includes(x) && Object.keys(m).length)), accounts: d.accounts.filter((a) => accountPids().includes(a.slice(0, a.indexOf("/")))), keys: d.keys, redact: d.redact || "follow", unlists: !!d.unlists, template: d.template || "" }, t(g ? "{name} saved" : "{name} added", { name: d.name.trim() || idOf() }))
         .then(() => saveBtn.classList.remove("busy"));
     };
     // what goes wrong is said where it is seen, never a click that does nothing

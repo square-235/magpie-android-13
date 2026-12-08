@@ -1166,7 +1166,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	// and, when settings say to, keeps the computer awake while agents work
 	bg.Go("awake.Keep", func() {
 		awake.Keep(ctx, func() awake.Level {
-			switch set := settings.Load(); {
+			switch set := settings.Shared(); {
 			case !set.KeepAwake:
 				return awake.Off
 			case set.KeepAwakeDisplay:
@@ -1941,7 +1941,7 @@ func newModelRows(r *http.Request, shown []provider.Entry) modelRows {
 	told := local(r) || sharedWith(r)
 	rs := modelRows{tiers: codexTiers(shown), prices: told && r.Header.Get(provider.PricesHeader) != ""}
 	if told {
-		rs.priceOf = provider.EntryPricer(settings.Load(), provider.GroupFinder())
+		rs.priceOf = provider.EntryPricer(settings.Shared(), provider.GroupFinder())
 	}
 	return rs
 }
@@ -1975,7 +1975,7 @@ func pricedModelObject(r *http.Request, e provider.Entry) map[string]any {
 	toolsTold(m, e)
 	ratesTold(m, e)
 	if local(r) || sharedWith(r) {
-		if pr, ok := provider.EntryPriceIn(settings.Load(), provider.GroupFinder(), e); ok {
+		if pr, ok := provider.EntryPriceIn(settings.Shared(), provider.GroupFinder(), e); ok {
 			m["pricing"] = catalog.OpenRouterPricing(pr)
 		}
 	}
@@ -2037,7 +2037,7 @@ func cursorLocalModel(m map[string]any, e provider.Entry) {
 func mediaNamer(r *http.Request) func(ref, name, pname string) (string, string) {
 	set := settings.Shared()
 	if r.Header.Get(provider.DrawersHeader) != "" || r.Header.Get(provider.VideomakersHeader) != "" ||
-		provider.SuffixModeFor(agentOf(r)) != provider.SuffixID {
+		r.Header.Get(provider.ServingHeader) != "" || provider.SuffixModeFor(agentOf(r)) != provider.SuffixID {
 		return func(_, name, pname string) (string, string) { return name, name + " · " + pname }
 	}
 	set.IDNames = true // the caller's own mode, not every agent's
@@ -2131,29 +2131,39 @@ func videomakerObjects(r *http.Request) []map[string]any {
 	return out
 }
 
-// retrievalObjects are the embedding or rerank models, kind's, that
-// magpie serves on /v1/embeddings or /v1/rerank (RetrievalModels), as a
-// client asks for them (?kind=embedding,rerank, listKinds): "kind":
-// "embedding" or "rerank", each provider's by "provider/model", the id
-// either route takes. supported_endpoint_types is new-api's word for the
-// route, which Cherry Studio's new-api provider reads the model's kind
-// from (listModels.ts ENDPOINT_TYPE_ALIASES: "embeddings",
-// "jina-rerank"). Models disabled in magpie are left out, and a gateway
-// key held to some models or accounts is told of those alone, as its
-// chat list is (#2579).
+// retrievalObjects are the models of kind's API other than chat, images
+// and video that magpie serves: embedding or rerank models on
+// /v1/embeddings or /v1/rerank (RetrievalModels), text-to-speech or
+// speech-to-text ones on /v1/audio/speech or /v1/audio/transcriptions
+// (provider.AudioModels, those Settings › Models › Speech offers), as a
+// client asks for them (?kind=embedding,rerank,speech,transcription,
+// listKinds) or another magpie does (provider.ServingHeader): "kind" is
+// the API's ("embedding", "rerank", "speech", "transcription"), each
+// provider's by "provider/model", the id the route takes.
+// supported_endpoint_types is new-api's word for the route, which Cherry
+// Studio's new-api provider reads the model's kind from (listModels.ts
+// ENDPOINT_TYPE_ALIASES: "embeddings", "jina-rerank"); an audio model's
+// has no such word, and says none. Models disabled in magpie are left
+// out, and a gateway key held to some models or accounts is told of those
+// alone, as its chat list is (#2579).
 func retrievalObjects(r *http.Request, kind string) []map[string]any {
 	who, held := keyListHolds(r)
 	named := mediaNamer(r)
 	path, ends := "/v1/embeddings", []string{"embeddings"}
-	if kind == catalog.ServesRerank {
+	switch kind {
+	case catalog.ServesRerank:
 		path, ends = "/v1/rerank", []string{"jina-rerank"}
+	case catalog.ServesSpeech:
+		path, ends = "/v1/audio/speech", nil
+	case catalog.ServesTranscription:
+		path, ends = "/v1/audio/transcriptions", nil
 	}
 	var out []map[string]any
 	for _, p := range provider.All() {
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
-		for _, m := range RetrievalModels(p, kind) {
+		for _, m := range servedModels(p, kind) {
 			if _, off := modelOff(p, m.ID, p.ID+"/"+m.ID); off {
 				continue
 			}
@@ -2163,12 +2173,36 @@ func retrievalObjects(r *http.Request, kind string) []map[string]any {
 			name, label := named(p.ID+"/"+m.ID, cmp.Or(m.Name, m.ID), p.Name)
 			o := map[string]any{"id": p.ID + "/" + m.ID, "object": "model", "type": "model", "kind": kind, "created": 0,
 				"owned_by": p.ID, "display_name": name, "magpie_label": label,
-				"native_endpoints": []string{path}, "supported_endpoint_types": ends,
-				"magpie_via": catalog.ViaHere(m.Via)}
+				"native_endpoints": []string{path},
+				"magpie_via":       catalog.ViaHere(m.Via)}
+			if ends != nil {
+				o["supported_endpoint_types"] = ends
+			}
 			if m.Context > 0 {
 				o["context_window"] = m.Context
 			}
 			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// servedModels are p's models of kind's API as retrievalObjects lists
+// them: its speech or transcription models as Settings › Models › Speech
+// offers them (AudioModels: the user's own, a plugin's own list's, the
+// vendor's list's and the preset's), its embedding or rerank models as
+// their routes take them (RetrievalModels).
+func servedModels(p provider.Provider, kind string) []catalog.Model {
+	if kind != catalog.ServesSpeech && kind != catalog.ServesTranscription {
+		return RetrievalModels(p, kind)
+	}
+	if p.ServesNone() {
+		return nil
+	}
+	var out []catalog.Model
+	for _, m := range p.AudioModels() {
+		if m.Serves == kind {
+			out = append(out, m)
 		}
 	}
 	return out
@@ -2212,9 +2246,9 @@ func catalogFor(r *http.Request) []provider.Entry {
 
 // listKinds is which of magpie's models a /v1/models call lists: its chat
 // models alone, unless it names the kinds it wants in ?kind= (chat, image,
-// video, embedding, rerank, comma separated; all for every one). The
-// others are listed only when asked for, each marked "kind"
-// (drawerObjects, videomakerObjects, retrievalObjects): OpenAI's own list
+// video, embedding, rerank, speech, transcription, comma separated; all
+// for every one). The others are listed only when asked for, each marked
+// "kind" (drawerObjects, videomakerObjects, retrievalObjects): OpenAI's own list
 // puts gpt-image and sora among its chat models with nothing to tell them
 // apart, and the clients and agents that offer every id this list gives
 // as a model to chat with (OpenCode's, Cherry Studio's, ZCode's pasted
@@ -2254,10 +2288,14 @@ func listKinds(r *http.Request) (k listKind, err error) {
 				k.embedding = true
 			case "rerank":
 				k.rerank = true
+			case "speech":
+				k.speech = true
+			case "transcription":
+				k.transcription = true
 			case "all":
-				k = listKind{true, true, true, true, true}
+				k = listKind{chat: true, image: true, video: true, embedding: true, rerank: true, speech: true, transcription: true}
 			default:
-				return listKind{}, fmt.Errorf("kind %q: /v1/models lists the kinds chat, image, video, embedding and rerank (or all), comma separated", kind)
+				return listKind{}, fmt.Errorf("kind %q: /v1/models lists the kinds chat, image, video, embedding, rerank, speech and transcription (or all), comma separated", kind)
 			}
 		}
 	}
@@ -2265,7 +2303,9 @@ func listKinds(r *http.Request) (k listKind, err error) {
 }
 
 // listKind is which kinds of model a /v1/models call lists (listKinds).
-type listKind struct{ chat, image, video, embedding, rerank bool }
+type listKind struct {
+	chat, image, video, embedding, rerank, speech, transcription bool
+}
 
 // cherryStudio is a request of Cherry Studio's: with the key magpie's link
 // gives it (agentOf), or a key the user typed in by hand, by its User-Agent,
@@ -2482,11 +2522,21 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	if videos || r.Header.Get(provider.VideomakersHeader) != "" {
 		data = append(data, videomakerObjects(r)...)
 	}
-	if kinds.embedding {
+	// another magpie asks for the models of every other API at once
+	// (provider.ServingHeader), so its Remote magpie provider has them for
+	// those routes and their pickers, as it has the image and video ones
+	serving := r.Header.Get(provider.ServingHeader) != ""
+	if kinds.embedding || serving {
 		data = append(data, retrievalObjects(r, catalog.ServesEmbedding)...)
 	}
-	if kinds.rerank {
+	if kinds.rerank || serving {
 		data = append(data, retrievalObjects(r, catalog.ServesRerank)...)
+	}
+	if kinds.speech || serving {
+		data = append(data, retrievalObjects(r, catalog.ServesSpeech)...)
+	}
+	if kinds.transcription || serving {
+		data = append(data, retrievalObjects(r, catalog.ServesTranscription)...)
 	}
 	if r.Header.Get(provider.DecidersHeader) != "" {
 		// the decision models its own pickers offer: of a provider with
@@ -3220,7 +3270,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// dirOf, a pause by folder): held, one parse serves them all
 	// (factsOf), where each read parsed the whole conversation again,
 	// ~27 MB a time for a 4 MB Codex request (XiaoYin_OK on X)
-	holdBody(r.Context(), plain)
+	if rel := holdBodyScoped(plain, nil); rel != nil {
+		defer rel()
+	}
 	capture := &captureResponseWriter{ResponseWriter: w}
 	if wholeBodies {
 		capture.whole = &spool{limit: wholeBodyLimit, pattern: "magpie-whole-*"}
@@ -3842,7 +3894,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// image: the model picked is given the description, not left to fail
 	// over to the same model at another provider that sees (xyenon)
 	unknownSight := false
-	if !isGroup && (imageInput == nil || *imageInput) && hasImage(from, body) && s.blindTo(p.ID, model, imageInput) {
+	if !isGroup && (imageInput == nil || *imageInput) && s.blindTo(p.ID, model, imageInput) && hasImage(from, body) {
 		if _, ok := seeing(); ok {
 			no := false
 			imageInput, unknownSight = &no, imageInput == nil && !s.sightRefused(p.ID, model)
@@ -4241,7 +4293,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// groupUnknown is whether the member the images are first described
 	// for is counted text-only for knowing nothing of it (CallFor.Unknown)
 	groupUnknown := false
-	if isGroup && hasImage(from, body) {
+	if isGroup && provider.HeldSettings().Vision != "off" && hasImage(from, body) {
 		if see, ok := seeing(); ok {
 			seenGroup = sync.OnceValues(func() ([]byte, error) {
 				return s.seenBody(withDescribeFor(r.Context(), call.Agent, call.Model, sessionOf(r.Header), groupUnknown), from, body, see)
@@ -7913,6 +7965,9 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	body = copilotGrokFlat(p, to, body)
 	body = kimiToolEnumTypes(p, to, body)
 	body = kimiToolRefTypes(p, to, body)
+	// tool schemas whose $refs loop where Vertex AI turns the request
+	// away, broken (ref_loops.go, #9463)
+	body = googleToolRefLoops(to, body)
 	body = geminiTypes(body, copilotGemini(p, body))
 	body = kimiLockedSampling(p, to, body)
 	body = clinePin(p, to, body)
@@ -8554,7 +8609,16 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// a relay's effort family goes as the id of the effort asked
 	// (effort_variants.go); any other model as magpie knows it
 	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, p.SentIDAt(model, sentEffortIf(p, model, proto, body)))
-	body = rewriteModel(body, upstream)
+	var relModel func()
+	if proto == provider.Anthropic && !anthropicModel.MatchString(model) && !provider.Reasonless(p.ID, model) &&
+		!anthropicReplaysThinking(p.VendorHost(), model) && !anthropicReplaysThinking(p.VendorHost(), upstream) {
+		body, relModel = rewriteModelAndThinkingOffHeld(body, upstream)
+	} else {
+		body, relModel = rewriteModelHeld(body, upstream)
+	}
+	if relModel != nil {
+		defer relModel()
+	}
 	// the name it goes out as, for ${modelProvider} and ${modelName} in
 	// the user's headers (modelparts.go)
 	r = r.WithContext(provider.WithSentName(r.Context(), p.ID, upstream))
@@ -8834,7 +8898,11 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			body = withThinkingOnToolTurns(body)
 		}
 		if !anthropicModel.MatchString(model) && !provider.Reasonless(p.ID, model) {
-			body = thinkingOffUnlessAsked(body)
+			var relThink func()
+			body, relThink = thinkingOffUnlessAskedHeld(body)
+			if relThink != nil {
+				defer relThink()
+			}
 			// Claude Code's auto mode classifier, on a vendor's model that
 			// may think whatever it is told (#250); a Claude model's request
 			// goes as it was sent, safeguards and all
@@ -12034,7 +12102,13 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		// the vendor failing, with the status its words would have come
 		// with: a minute limit in a 200 stream is a 429, not a 502
 		resetsOn(w, col.errResets)
-		return writeVendorError(w, from, cmp.Or(col.errStatus, streamStatus(said)), nameOnce(p, said), col.errSaid), said
+		told := col.errSaid
+		if col.errVendor != "" && !topGet(told, "error").Get("code").Exists() {
+			// the vendor's own code for a failure of no request's fault,
+			// as the same reply relayed says it (#9421)
+			told, _ = json.Marshal(map[string]any{"error": map[string]string{"code": col.errVendor}})
+		}
+		return writeVendorError(w, from, cmp.Or(col.errStatus, streamStatus(said)), nameOnce(p, said), told), said
 	}
 	if col.err == "" && !ended && saysItsEnd(p, actual, model) && r.Context().Err() == nil && endsAtProbeCap(actual, request.MaxTokens, spent) {
 		// a short probe's reply that stopped at its own small limit with
@@ -12719,18 +12793,122 @@ func modelOf(body []byte) string {
 // Claude Code in (packy) takes a body with its fields sorted and its < and >
 // escaped, as re-encoding leaves it, for one tampered with (#179).
 func rewriteModel(body []byte, model string) []byte {
+	out, _ := rewriteModelWithLong(body, model, false)
+	return out
+}
+
+func rewriteModelHeld(body []byte, model string) ([]byte, func()) {
+	out, pre := rewriteModelWithLong(body, model, true)
+	if pre == nil {
+		return out, nil
+	}
+	return out, holdBodyScoped(out, pre)
+}
+
+// rewriteModelAndThinkingOffHeld applies rewriteModel and thinkingOffUnlessAsked
+// in a single allocation when body is a held long JSON object that needs both.
+func rewriteModelAndThinkingOffHeld(body []byte, model string) ([]byte, func()) {
+	if len(body) >= validMemoMin {
+		valid, members := longBody(body)
+		if valid && members != nil {
+			lead := skipJSONSpace(body, 0)
+			raw := body[lead:]
+			modelIdx := -1
+			hasThinking := false
+			for i, m := range members {
+				k := raw[m.k0:m.k1]
+				if modelIdx < 0 && keyIs(k, "model") {
+					modelIdx = i
+				} else if keyIs(k, "thinking") {
+					hasThinking = true
+				}
+			}
+			if !hasThinking && modelIdx >= 0 {
+				m := members[modelIdx]
+				val := raw[m.v0:m.v1]
+				if len(val) >= 2 && val[0] == '"' {
+					if s, ok := stringBytes(val); ok && string(s) == model {
+						return thinkingOffUnlessAskedHeld(body)
+					}
+					b := bytes.TrimRight(body, " \t\r\n")
+					if len(b) >= 2 && b[len(b)-1] == '}' {
+						name, _ := json.Marshal(model)
+						idx := lead + m.v0
+						needComma := len(members) > 0
+						extra := len(thinkingOffSuffix)
+						if needComma {
+							extra++
+						}
+						out := make([]byte, 0, len(b)-1-len(val)+len(name)+extra)
+						out = append(out, b[:idx]...)
+						out = append(out, name...)
+						out = append(out, b[idx+len(val):len(b)-1]...)
+						if needComma {
+							out = append(out, ',')
+						}
+						kStart := len(out)
+						out = append(out, thinkingOffSuffix...)
+						shifted := shiftMembers(members, m.v0, len(val), len(name))
+						ks := kStart - lead
+						ke := ks + len(`"thinking"`)
+						vs := ke + 1
+						ve := len(out) - 1 - lead
+						shifted = append(shifted, memberSpan{k0: ks, k1: ke, v0: vs, v1: ve})
+						return out, holdBodyScoped(out, &heldLong{n: len(out), valid: true, members: shifted})
+					}
+				}
+			}
+		}
+	}
+	return rewriteModelHeld(body, model)
+}
+
+func rewriteModelWithLong(body []byte, model string, keepLong bool) ([]byte, *heldLong) {
+	var oldMembers []memberSpan
+	var lead int
+	if len(body) >= validMemoMin {
+		valid, members := longBody(body)
+		if valid && members != nil {
+			oldMembers = members
+			lead = skipJSONSpace(body, 0)
+			raw := body[lead:]
+			for _, m := range members {
+				if keyIs(raw[m.k0:m.k1], "model") {
+					val := raw[m.v0:m.v1]
+					if len(val) < 2 || val[0] != '"' {
+						return withFields(body, map[string]any{"model": model}), nil
+					}
+					if s, ok := stringBytes(val); ok && string(s) == model {
+						return body, nil
+					}
+					name, _ := json.Marshal(model)
+					idx := lead + m.v0
+					out := make([]byte, 0, len(body)-len(val)+len(name))
+					out = append(out, body[:idx]...)
+					out = append(out, name...)
+					out = append(out, body[idx+len(val):]...)
+					if keepLong {
+						shifted := shiftMembers(oldMembers, m.v0, len(val), len(name))
+						return out, &heldLong{n: len(out), valid: true, members: shifted}
+					}
+					return out, nil
+				}
+			}
+			return withFields(body, map[string]any{"model": model}), nil
+		}
+	}
 	v := topGet(body, "model")
 	if v.Type == gjson.String && v.Str == model {
-		return body
+		return body, nil
 	}
-	if v.Type != gjson.String || v.Index <= 0 || !gjson.ValidBytes(body) {
-		return withFields(body, map[string]any{"model": model})
+	if v.Type != gjson.String || v.Index <= 0 || !jsonValid(body) {
+		return withFields(body, map[string]any{"model": model}), nil
 	}
 	name, _ := json.Marshal(model)
-	out := make([]byte, 0, len(body)+len(name))
+	out := make([]byte, 0, len(body)-len(v.Raw)+len(name))
 	out = append(out, body[:v.Index]...)
 	out = append(out, name...)
-	return append(out, body[v.Index+len(v.Raw):]...)
+	return append(out, body[v.Index+len(v.Raw):]...), nil
 }
 
 // developerAsSystem turns "developer" messages into "system" ones. Agents
@@ -13853,6 +14031,46 @@ func writeErrorSaid(w http.ResponseWriter, proto provider.Protocol, status int, 
 		}
 	}
 	return writeErrorAs(w, proto, status, typ, msg, code, param)
+}
+
+// streamErrorType is the type an Anthropic- or Chat-shaped error event
+// magpie writes into a stream names for ev: the one errorTypeFor names
+// for the status the upstream's error stood for, as a client answered
+// with that status would be told. Every error went as api_error, so an
+// upstream's overload or rate limit, translated, was an error of no kind
+// to the agent, where the same error relayed said overloaded_error or
+// rate_limit_error (#9421). A refusal, its Code its own, stays
+// api_error; a 413 that is no context overflow is request_too_large, as
+// a 413 JSON body is (writeErrorSaid).
+func streamErrorType(ev Event) string {
+	if ev.Status == http.StatusRequestEntityTooLarge && ev.Code != "context_length_exceeded" {
+		return "request_too_large"
+	}
+	if ev.Code != "" || ev.Status == 0 {
+		return "api_error"
+	}
+	return errorTypeFor(ev.Status)
+}
+
+// responsesCodeFor is the code a Responses error event magpie writes
+// names for a failure of status with msg, when the upstream named none of
+// its own: the ones Codex reads (codex-rs codex-api
+// sse/responses_error.rs). server_error, which Codex asks again as a
+// dropped stream, went for every failure, so an overload from an
+// upstream of another protocol was asked again where the same overload
+// relayed was the model at capacity (#9421, #1418).
+func responsesCodeFor(status int, msg string) string {
+	switch {
+	case tooLong(status, msg):
+		return "context_length_exceeded"
+	case saidOverloaded(status, msg):
+		return "server_is_overloaded"
+	case status == http.StatusTooManyRequests:
+		return "rate_limit_exceeded"
+	case status == http.StatusPaymentRequired:
+		return "insufficient_quota"
+	}
+	return "server_error"
 }
 
 // errorTypeFor is the error type an OpenAI- or Anthropic-shaped answer
