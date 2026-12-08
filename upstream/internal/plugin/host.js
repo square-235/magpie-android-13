@@ -1317,6 +1317,11 @@ function changeAuth(change) {
       if (out !== false && (known || Object.keys(all).length > 0)) {
         await writeAuth(all)
         noteAuth(all, true)
+        // read again at the next readAuth; one refused then (a file a
+        // scanner holds on Windows) gives what was written here, never
+        // the sign-ins from before it: a renewed token read back as the
+        // spent one is spent again
+        authSeen = { mtimeMs: -1, size: -1, ino: -1, raw: null, all }
       }
       return out
     } finally {
@@ -1573,6 +1578,16 @@ function makeClient() {
         const id = opts?.path?.id ?? opts?.id
         if (typeof id === "string") await removeAuth(keyFor(id))
         return { data: true }
+      },
+      // magpie's own: lock({path: {id}}, fn) runs fn(stored) holding the
+      // account's renewal lock (underRenewLock) and gives what fn gives.
+      // An older magpie answers it with a stub that never calls fn, so a
+      // plugin knows it is there by fn having run.
+      lock: async (opts, fn) => {
+        if (typeof fn !== "function") throw new TypeError("auth.lock takes a function to run")
+        const id = opts?.path?.id ?? opts?.id
+        if (typeof id !== "string") return fn(undefined)
+        return underRenewLock(keyFor(id), fn)
       },
     },
     tui: {
@@ -2007,6 +2022,39 @@ function withProviders(l) {
   const a = auths()
   const servedBy = Object.fromEntries(ids.filter((id) => a.get(id) && a.get(id).spec !== l.spec).map((id) => [id, a.get(id).spec]))
   return { ...l, provides: ids, ...(Object.keys(servedBy).length ? { servedBy } : {}) }
+}
+
+// withFiles is a plugin added by its path (target), loaded with no error,
+// with the files of its folder Bun loaded as modules: its entry and what
+// that imports, its node_modules and dot folders left out. magpie starts
+// the host again when one of them changes (pathsStamp), not when the
+// plugin writes something else into its folder, such as the data its
+// panel reads: that started the host again at once, which ran the
+// plugin, which wrote it again (lzyleo on Discord). No list, when Bun
+// has no require.cache or none of its modules is in the folder, is
+// unknown: magpie then looks at every file there.
+function withFiles(l, target) {
+  if (!target || l.error) return l
+  const cache = typeof require === "undefined" ? undefined : require.cache
+  if (!cache || typeof cache !== "object") return l
+  const st = fs.statSync(target, { throwIfNoEntry: false })
+  if (!st) return l
+  // the folder as named and as it really is (a link to it), whichever
+  // Bun keyed its modules by
+  const dir = st.isDirectory() ? target : path.dirname(target)
+  const dirs = [dir]
+  try { dirs.push(fs.realpathSync(dir)) } catch {}
+  const files = new Set()
+  for (const f of Object.keys(cache)) {
+    if (!path.isAbsolute(f)) continue
+    for (const d of dirs) {
+      const rel = path.relative(d, f)
+      if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue
+      if (rel.split(path.sep).some((s) => s === "node_modules" || s.startsWith("."))) continue
+      files.add(f)
+    }
+  }
+  return files.size ? { ...l, files: [...files].sort() } : l
 }
 
 // ---- tools ----------------------------------------------------------------
@@ -3494,12 +3542,19 @@ function renewal(provider, key) {
   r = renew(provider, key, a).finally(() => {
     renewing.delete(key)
     // nor does magpie stop it in the middle of one (host.go's stop)
-    send({ event: "renewing", count: renewing.size })
+    tellRenewing()
     done()
   })
   renewing.set(key, r)
-  send({ event: "renewing", count: renewing.size })
+  tellRenewing()
   return r
+}
+
+// tellRenewing tells magpie how many renewals are under way: magpie's own
+// (renewing) and those a plugin makes in a request under the account's
+// renewal lock (renewLocking), which a stopped host is let finish alike.
+function tellRenewing() {
+  send({ event: "renewing", count: renewing.size + renewLocking })
 }
 
 // fresh renews the sign-in at key when it is due, waiting at most
@@ -3631,6 +3686,53 @@ function changed(now, was) {
   return !now || secretOf(now) !== secretOf(was) || now.access !== was.access
 }
 
+// A plugin that renews a sign-in itself, inside a request (WorkBuddy's
+// renewal before a request once its token is a day old, its renewal after
+// a 401), spent the refresh token outside the lock above: two hosts of one
+// magpie (one restarted while the old one finishes its calls, a CLI's) each
+// spent it, and a vendor that spends one once revoked the whole sign-in
+// (plugins#332, #8763, plugins#2156). And a host stopped in the middle
+// was killed two seconds in, the vendor having spent the old token and the
+// new one never saved. So the plugin is offered client.auth.lock({path:
+// {id}}, fn): fn(stored) runs holding the account's renewal lock, stored
+// being the sign-in as plugin-auth.json holds it now (read past authSeen),
+// so a token another host renewed and saved meanwhile is taken rather than
+// spent again. What fn saves (auth.set) is saved before the lock is let go.
+// It counts as a renewal while it runs: the host doesn't exit, nor magpie
+// kill it, in the middle of one. Called again for the same account within
+// fn, or from magpie's own renewal (auth.refresh, which holds the lock
+// already), it runs fn at once.
+let renewLocking = 0
+const renewHeld = new AsyncLocalStorage() // the accounts whose lock is held here
+const heldWith = (key) => new Set([...(renewHeld.getStore() ?? []), key])
+
+async function underRenewLock(key, fn) {
+  const stored = () => {
+    let all
+    try {
+      all = readAuthState().all
+    } catch {
+      // refused for a moment: the last good read, this host's writes in it
+      all = readAuth()
+    }
+    const v = all[key]
+    return v === undefined ? undefined : structuredClone(v)
+  }
+  if (renewHeld.getStore()?.has(key)) return fn(stored())
+  const unlock = await lockRenew(key)
+  pending++
+  renewLocking++
+  tellRenewing()
+  try {
+    return await renewHeld.run(heldWith(key), () => fn(stored()))
+  } finally {
+    unlock()
+    renewLocking--
+    tellRenewing()
+    done()
+  }
+}
+
 async function renew(provider, key, a) {
   const was = readAuth()[key]
   const at = renewAt(a, was)
@@ -3661,7 +3763,7 @@ async function renewLocked(provider, key, a, was) {
   const held = unsaved.get(key)
   let got = held && held.secret === secretOf(was) ? held.fields : undefined
   try {
-    got ??= await inScope(provider, key, () => a.refresh(JSON.parse(JSON.stringify(was)), provider))
+    got ??= await renewHeld.run(heldWith(key), () => inScope(provider, key, () => a.refresh(JSON.parse(JSON.stringify(was)), provider)))
   } catch (e) {
     // the token was spent by a host that didn't wait for this one's lock
     // (a magpie from before it) and saved what it got: not signed out
@@ -4241,7 +4343,8 @@ const handlers = {
     await loadPlugins(p.plugins ?? [])
     // from here on, when magpie holds this host as the one calls go to
     watchHeavy(p.heavy)
-    return { plugins: loaded.map(withProviders) }
+    const paths = new Map((p.plugins ?? []).filter((x) => x.path).map((x) => [x.spec, x.target]))
+    return { plugins: loaded.map(withProviders).map((l) => withFiles(l, paths.get(l.spec))) }
   },
   providers: (p, signal) => providers(p ?? {}, signal),
   prompt: async (p) => ({ prompt: await nextPrompt(p.provider, p.method, p.inputs ?? {}) }),

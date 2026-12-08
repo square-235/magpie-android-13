@@ -437,8 +437,37 @@ it), the call is a reply of its own: a message with that one `tool_use`
 calls too). The first message written after such a call is the one that
 made it. Its rows are left out (`lateID`), and its usage is billed with the
 next reply. A call in that message that wasn't made yet becomes its own
-reply when it is made (`written`). A reply told this way has no words or
-thinking: the model's text before its call is lost to the client.
+reply when it is made (`written`). Only the calls awaited as a left-out
+message began (`owed`) are given up on when another message comes
+without them; a call told by itself after that waits for the next
+message. Claude Code 2.1.339 writes every message only after its calls'
+results are in (0 of 12 calls within `callFirst`, #9441), so every call
+is told by itself and each message is left out in turn. Before `owed`,
+the message left out in the turn before was still `lateID`: the next late
+message looked like one written after calls it didn't have, those calls
+were given up on, and the message was told whole. Its call, told
+already, was skipped, and the client got a 200 with `stop_reason`
+`tool_use` and no `tool_use` block, which Codex ended its turn on in
+silence. A message that ends the turn (`end_turn` or `stop_sequence`)
+gives up every call still awaited: those stops come with no call, so no
+later message will have them, and left out, its words were lost and
+nothing ended the reply. Any other stop gives up nothing, since a
+refused message was seen holding its own call; a `max_tokens` or
+`refusal` message without its call still leaves the reply waiting. A
+reply told this way has no words or thinking: the model's text before
+its call is lost to the client.
+
+Whatever the path, a reply never stops on `tool_use` without a
+`tool_use` block. A message told whole that stops on `tool_use` but
+shows the client none of its calls (each told already by its own call,
+or Claude Code's own) goes on into the next message, as after Claude
+Code's own call (`end`); a turn whose result comes with no message after
+it ends the reply with `end_turn`. `reply` in the TUI call tests checks
+this for every reply they read. `TestClaudeTUIRealClaudeCode` runs a real
+Claude Code against a stand-in for Anthropic, with no account, when
+`MAGPIE_REAL_CLAUDE` and `MAGPIE_REAL_HELPER` name the binaries; with
+`MAGPIE_REAL_PACE=150ms` its stream comes as slowly as Anthropic's, and
+both 2.1.337 and 2.1.339 then write each message after its call's result.
 
 A reply that more than one message makes (a late message, Claude Code's
 own ToolSearch or WebSearch, a cut stream's retry) tells its client the
@@ -1042,9 +1071,13 @@ removed by the `session_id` the helper's init line names (`dropOneOff`),
 so the folder's project doesn't fill with "hi"s. The helper is told when
 its caller stops waiting (`claudetui.DeadlineEnv`, the context's deadline
 less `oneOffMargin`, at most a quarter of what is left) and ends then on
-its own, saying what Claude Code hadn't done and its last screen ("Claude
-Code hadn't drawn /usage's panel in the 16.9s its caller waits for it:
-…"). Killed at the deadline instead, it said nothing, and on Windows the
+its own, saying what Claude Code hadn't done and the rows under its
+prompt, or that nothing was drawn ("Claude Code hadn't drawn /usage's
+panel in the 16.9s its caller waits for it; under the prompt: …"). That
+line never quotes the screen itself: at a deadline the prompt and the
+transcript hold the message and the answer under way, and the line is in
+the stderr tail the 502 carries; the screen goes on the `screen|` rows
+after it, which `unscreened` drops (`late`, #9355). Killed at the deadline instead, it said nothing, and on Windows the
 reading's error was "exit status 1" alone. A run that still says nothing
 is "Claude Code's interactive mode said nothing before magpie stopped
 waiting for it" (`oneOffErr`), and the card says the reason
