@@ -237,6 +237,14 @@ type Group struct {
 	Placed   []string `json:"placed,omitempty"`
 	Routing  string   `json:"routing,omitempty"`  // as Provider.Routing, over all the members' keys and accounts; or Manual
 	Affinity string   `json:"affinity,omitempty"` // as Provider.Affinity
+	// NoReroute is, under Stays: Strict, that a conversation whose key or
+	// account is gone (switched off, removed, taken out of the group, or,
+	// for a member that pins one account on another magpie by its own
+	// X-Magpie-Account header, pinned to another) is refused rather than
+	// routed anew: the agent is told to start a new conversation, which
+	// is routed as usual (Anifalak on Discord). Unset under any other
+	// Stays.
+	NoReroute bool `json:"noReroute,omitempty"`
 	// RoutedAt is when the user last changed Routing (SaveGroup): a
 	// conversation the group last answered before it is routed the new
 	// way at its next turn under Stays: Auto, whatever its old member
@@ -1235,7 +1243,15 @@ func foundFrom(entries, idle []Entry) []Entry {
 	for _, e := range entries {
 		have[e.ID] = true
 	}
-	idle = slices.DeleteFunc(slices.Clone(idle), func(e Entry) bool { return have[e.ID] })
+	// idle's models entries lacks, in a list of their own only when there
+	// are any: most often there are none
+	var lack []Entry
+	for _, e := range idle {
+		if !have[e.ID] {
+			lack = append(lack, e)
+		}
+	}
+	idle = lack
 	if len(idle) == 0 {
 		return entries
 	}
@@ -1249,7 +1265,7 @@ func foundFrom(entries, idle []Entry) []Entry {
 		}
 		return len(at)
 	}
-	out := append(slices.Clone(entries), idle...)
+	out := append(append(make([]Entry, 0, len(entries)+len(idle)), entries...), idle...)
 	slices.SortStableFunc(out, func(a, b Entry) int { return cmp.Compare(pos(a), pos(b)) })
 	return out
 }
@@ -2588,6 +2604,9 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	}
 	if !slices.Contains(Affinities, g.Affinity) {
 		g.Affinity = ""
+	}
+	if g.Affinity != AffinityStrict {
+		g.NoReroute = false
 	}
 	if g.Pick = strings.TrimPrefix(strings.TrimSpace(g.Pick), "magpie/"); g.Pick != "" {
 		g.Pick = cleanMember(entries, g.Pick)

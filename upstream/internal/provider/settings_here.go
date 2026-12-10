@@ -23,7 +23,7 @@ import (
 var settingFields = []string{
 	// models
 	"ListOff", "Models", "NoModels", "BestInFamily", "FreeOnly", "PickedFrom", "Delisted", "DelistedAt",
-	"RefreshEvery", "AutoInclude", "Unlisted", "HiddenDrawers", "HiddenVideomakers", "Contexts", "Family",
+	"RefreshEvery", "AutoInclude", "Unlisted", "HiddenDrawers", "HiddenVideomakers", "HiddenAPIModels", "Contexts", "Family",
 	"AccountModels", "AccountModelsAll", "AccountModelsSeen",
 	// on or off
 	"Off",
@@ -32,7 +32,7 @@ var settingFields = []string{
 	// limits and rests
 	"MaxConcurrency", "MaxAccounts", "AccountConcurrency", "AccountWeights", "QueueLimit", "QueueWait",
 	"FirstToken", "MaxRPM", "MaxSessions", "MaxImages", "QuotaRest", "QuotaResetAt", "RestCap", "LimitRestOff",
-	"AccountCaps", "AccountWindowCaps", "AccountWindowAmounts", "CapStop", "CapCareful", "KeySpendCaps",
+	"AccountCaps", "AccountCapsPermille", "AccountWindowCaps", "AccountWindowCapsPermille", "AccountWindowAmounts", "CapStop", "CapCareful", "KeySpendCaps",
 	"Budgets",
 	// prices and balances
 	"PriceRate", "CountFree", "Billing", "RateWindows", "KeyOwnBalances", "KeyPriceRates", "TopUpRate",

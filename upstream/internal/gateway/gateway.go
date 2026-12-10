@@ -59,13 +59,47 @@ const Token = "magpie"
 // go out as the AI SDK's ("ai-sdk/openai/…"), with nothing of Alma's own.
 func TokenFor(agent string) string { return Token + "-" + agent }
 
+// keyNamed is the agent r's key names (TokenFor), and whether it is one
+// naming an agent at all: a Claude Code config folder's (claudeFolderOf)
+// names none, being the plain token's but for the folder it tells apart,
+// so its requests are read as the plain token's are (its User-Agent's
+// agent, Claude Code's, its hook scripts' none).
+func keyNamed(r *http.Request) (string, bool) {
+	id, ok := strings.CutPrefix(callerKey(r), Token+"-")
+	if !ok || claudeFolderID(id) {
+		return "", false
+	}
+	return id, true
+}
+
+// claudeFolderOf is the Claude Code config folder's row (claude#<name>,
+// beside the claude row: a Claude Code run with CLAUDE_CONFIG_DIR at
+// ~/.claude-<name>) r's key names, "" for any other key. magpie gives
+// each folder's Claude Code TokenFor(that row), so a request of it is
+// held to the accounts the row is set to (agentHeld); it is counted as
+// Claude Code's all the same (keyNamed).
+func claudeFolderOf(r *http.Request) string {
+	if id, ok := strings.CutPrefix(callerKey(r), Token+"-"); ok && claudeFolderID(id) {
+		return id
+	}
+	return ""
+}
+
+// claudeFolderID says id is a Claude Code config folder's row's:
+// claude#<name>, claude-magpie's launch folder (claude#launch, which
+// is wired with the plain token) aside.
+func claudeFolderID(id string) bool {
+	name, ok := strings.CutPrefix(id, "claude#")
+	return ok && name != "" && name != "launch"
+}
+
 // agentOf is the agent a request came from: the one its token names
 // (TokenFor), else the one its User-Agent does.
 func agentOf(r *http.Request) string {
 	if id := pathAgent(r); id != "" {
 		return id
 	}
-	if id, ok := strings.CutPrefix(callerKey(r), Token+"-"); ok && id != "" {
+	if id, ok := keyNamed(r); ok && id != "" {
 		if id == T3Key && fromClaudeCode(r.Header) {
 			// the Claude Code T3 Code runs as magpie's instance, given a
 			// key of its own only to be told apart (t3_thread.go): counted
@@ -152,7 +186,7 @@ func claudeCodeInside(r *http.Request, agent string) bool {
 	if pathAgent(r) != "" {
 		return true
 	}
-	id, ok := strings.CutPrefix(callerKey(r), Token+"-")
+	id, ok := keyNamed(r)
 	return ok && id != ""
 }
 
@@ -249,7 +283,7 @@ func startedByAgent(r *http.Request, agent string) bool {
 	if pathAgent(r) != "" {
 		return false
 	}
-	if _, ok := strings.CutPrefix(callerKey(r), Token+"-"); ok {
+	if _, ok := keyNamed(r); ok {
 		return false
 	}
 	return agent != "claude-desktop" && agent != "cursor-local" && agent != ScienceID && !usage.IsAgent(agent)
@@ -777,6 +811,11 @@ type Server struct {
 	// ran, by "<provider>/<model>" (refuseSight): kept for the run alone,
 	// so a vendor that adds sight is asked again after a restart
 	blind sync.Map
+	// toolBlind are the models that turned away an image in a tool's
+	// output while this server ran, by "<provider>/<model>"
+	// (refuseToolImages): each is sent a tool's images in a user turn
+	// after its output (tool_images.go), kept for the run as blind is
+	toolBlind sync.Map
 	// the requests out at each key or account with a MaxConcurrency, and
 	// those waiting their turn (concurrency.go)
 	lanes lanes
@@ -2157,10 +2196,11 @@ func videomakerObjects(r *http.Request) []map[string]any {
 // Studio's new-api provider reads the model's kind from (listModels.ts
 // ENDPOINT_TYPE_ALIASES: "embeddings", "jina-rerank"); an audio model's
 // has no such word, and says none. Models disabled in magpie are left
-// out, and a gateway key held to some models or accounts is told of those
+// out, and so are those unticked in their provider's editor
+// (provider.HiddenAPIModels; a request that names one is still served),
+// and a gateway key held to some models or accounts is told of those
 // alone, as its chat list is (#2579).
 func retrievalObjects(r *http.Request, kind string) []map[string]any {
-	who, held := keyListHolds(r)
 	named := mediaNamer(r)
 	path, ends := "/v1/embeddings", []string{"embeddings"}
 	switch kind {
@@ -2172,29 +2212,45 @@ func retrievalObjects(r *http.Request, kind string) []map[string]any {
 		path, ends = "/v1/audio/transcriptions", nil
 	}
 	var out []map[string]any
+	for _, l := range retrievalListed(r, kind) {
+		p, m := l.p, l.m
+		name, label := named(p.ID+"/"+m.ID, cmp.Or(m.Name, m.ID), p.Name)
+		o := map[string]any{"id": p.ID + "/" + m.ID, "object": "model", "type": "model", "kind": kind, "created": 0,
+			"owned_by": p.ID, "display_name": name, "magpie_label": label,
+			"native_endpoints": []string{path},
+			"magpie_via":       catalog.ViaHere(m.Via)}
+		if ends != nil {
+			o["supported_endpoint_types"] = ends
+		}
+		if m.Context > 0 {
+			o["context_window"] = m.Context
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// listedModel is a model of a provider's.
+type listedModel struct {
+	p provider.Provider
+	m catalog.Model
+}
+
+// retrievalListed are the models of kind's API /v1/models?kind= lists
+// for r (retrievalObjects): apiListed of every provider switched on,
+// those a gateway key held to some models may use alone.
+func retrievalListed(r *http.Request, kind string) []listedModel {
+	who, held := keyListHolds(r)
+	var out []listedModel
 	for _, p := range provider.All() {
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
-		for _, m := range servedModels(p, kind) {
-			if _, off := modelOff(p, m.ID, p.ID+"/"+m.ID); off {
-				continue
-			}
+		for _, m := range apiListed(p, kind) {
 			if held && (!modelAllowed(who, p, m.ID) || !accountServes(who, p, m.ID)) {
 				continue
 			}
-			name, label := named(p.ID+"/"+m.ID, cmp.Or(m.Name, m.ID), p.Name)
-			o := map[string]any{"id": p.ID + "/" + m.ID, "object": "model", "type": "model", "kind": kind, "created": 0,
-				"owned_by": p.ID, "display_name": name, "magpie_label": label,
-				"native_endpoints": []string{path},
-				"magpie_via":       catalog.ViaHere(m.Via)}
-			if ends != nil {
-				o["supported_endpoint_types"] = ends
-			}
-			if m.Context > 0 {
-				o["context_window"] = m.Context
-			}
-			out = append(out, o)
+			out = append(out, listedModel{p, m})
 		}
 	}
 	return out
@@ -2217,6 +2273,58 @@ func servedModels(p provider.Provider, kind string) []catalog.Model {
 		if m.Serves == kind {
 			out = append(out, m)
 		}
+	}
+	return out
+}
+
+// apiListed are p's models of kind's API that lists of them show
+// (servedModels): less those disabled in magpie and those unticked in
+// p's editor (provider.HiddenAPIModels), which are still served when
+// named.
+func apiListed(p provider.Provider, kind string) []catalog.Model {
+	return slices.DeleteFunc(servedModels(p, kind), func(m catalog.Model) bool {
+		_, off := modelOff(p, m.ID, p.ID+"/"+m.ID)
+		return off || p.APIModelHidden(m.ID)
+	})
+}
+
+// EmbeddingModel is one of the embedding models magpie serves, as an
+// agent's config is given it.
+type EmbeddingModel struct {
+	ID   string // provider/model, what /v1/embeddings takes as model
+	Name string // as the agent's list names its chat models (provider.LabelsFor)
+}
+
+// EmbeddingModelsFor are the embedding models /v1/models?kind=embedding
+// lists (apiListed of every provider switched on), each named as the
+// agent of that id's list names a chat model: "text-embedding-v4 · Qwen
+// (China)", the name the user gave it, or with Model IDs as names its id.
+func EmbeddingModelsFor(agent string) []EmbeddingModel {
+	names := provider.HeldSettings().ModelNames
+	var es []provider.Entry
+	for _, p := range provider.All() {
+		if !p.On() || p.DecideOnly() {
+			continue
+		}
+		for _, m := range apiListed(p, catalog.ServesEmbedding) {
+			ref := p.ID + "/" + m.ID
+			if slices.ContainsFunc(es, func(e provider.Entry) bool { return e.ID == ref }) {
+				continue
+			}
+			e := provider.Entry{ID: ref, Model: m.ID, Name: cmp.Or(m.Name, m.ID), Plain: m.Plain, By: m.By, Provider: &p}
+			if n, ok := names[ref]; ok && n != "" {
+				e.Name, e.Default = n, e.Name
+			}
+			es = append(es, e)
+		}
+	}
+	if len(es) == 0 {
+		return nil
+	}
+	labels := provider.LabelsFor(agent, es)
+	out := make([]EmbeddingModel, len(es))
+	for i, e := range es {
+		out[i] = EmbeddingModel{ID: e.ID, Name: labels[i]}
 	}
 	return out
 }
@@ -3536,10 +3644,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		move(m, movedDshCompact)
 	}
 	// and, its provider out of its limit, on the same model from another
-	// provider: DSH compacts on the model it switches away from
-	if m := s.dshCompactElsewhere(r, agent, call.Kind, asked, from); m != "" {
+	// provider, else on a model of DSH's list that holds the conversation:
+	// DSH compacts on the model it switches away from
+	if m, why := s.dshCompactElsewhere(r, agent, call.Kind, asked, body, from); m != "" {
 		asked = m
-		move(m, movedDshCompactRested)
+		move(m, why)
 	}
 	// the Codex app's prompt suggestions on the model set for them, not
 	// the one its server names, which falls back to the provider's
@@ -4280,6 +4389,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		inOrder = routingOf(g.Routing) == provider.Ordered
 	}
 	cands, pl, aff, stuck := affine(scope, mode, rotate, spread, inOrder, hit != nil && hit.Ended > 0, r.Header, from, body, plain, cands, pl)
+	if isGroup && g.NoReroute && mode == provider.AffinityStrict && aff.Why == "gone" {
+		// the key or account a strict conversation is on is gone from
+		// the group, and the user set it to be refused then, not routed
+		// anew: on another account it reads the old one's history in a
+		// cache of its own (Anifalak on Discord). A 400, which agents
+		// don't retry; a new conversation is routed as usual
+		call.Status, call.Error = 400, "strict conversation's account gone"
+		// on the Routing page with the group and why, not as one
+		// turned away before routing (turnedAwayRoute)
+		rt := s.trace.beginFor(r, Route{Time: start, Agent: call.Agent, Session: sessionOf(r.Header), Kind: call.Kind, For: call.For, Model: call.Model, Provider: p.ID, Group: group, Affinity: aff})
+		s.trace.update(rt, func(t *Route) {
+			t.Done, t.Status, t.Error, t.Millis = true, call.Status, call.Error, time.Since(start).Milliseconds()
+		})
+		call.Route = rt.ID
+		writeError(w, from, 400, goneError(g.Name, aff))
+		turnedAway()
+		return
+	}
 	if from == provider.Responses {
 		// what this request carries sealed that wasn't known came in
 		// the reply of the conversation's last answerer (sealedWho)
@@ -4993,7 +5120,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				_, ended, back := s.lanes.out(c.who())
 				if nearCapAgain(r.Context(), c, nearUsed, nearAhead, held, ended) {
 					// every turn back before it was read is in it
-					s.lanes.readThrough(c.who(), back)
+					s.readTold(c.who(), back)
 				}
 				nearDone = done
 				// let in, the turn is out on the account from here, as a turn
@@ -5245,6 +5372,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// had every later turn refused (aaron0x10 on X). A new image
 			// stays, for it to turn away and the next to be asked
 			attemptBody, _ = textOnlyBody(from, attemptBody)
+		}
+		// sightBody is the try's images where the client put them, before
+		// a tool's are moved into a user turn: a moved one is the tool's
+		// still, not an image of the user's to be turned away for
+		sightBody := attemptBody
+		if s.toolImagesRefused(c.p.ID, c.model) {
+			// a model that took a tool's image only as text ("Only text
+			// tool outputs are supported", xiaoyumuxi on Discord) is sent
+			// it in a user turn after the output, where it sees it
+			// (tool_images.go)
+			attemptBody = toolImagesAsUserTurn(from, attemptBody)
 		}
 		// a middleware's onProvider changes what this provider is sent
 		attemptBody = triedOn(r.Context(), c.p, c.model, attemptBody)
@@ -6174,7 +6312,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// left out: its writer's refusal goes back as it came (#1099)
 			if !ok && checkpoint == nil && !s.compactsNatively(c.p, c.model) {
 				resealed = 3
-				if b, ok = withoutCompaction(body); ok {
+				if b, ok = withoutRefusedCompaction(body); ok {
 					refused(stuck, c.vendor(), attemptBody, b)
 				}
 			}
@@ -6197,6 +6335,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		if plainFor == c.who()+"|"+c.model && call.Status > 0 && call.Status < 400 {
 			effortUpdatesRefused(c.who(), c.model)
+		}
+		if !hw.passing && !s.toolImagesRefused(c.p.ID, c.model) && toolImageRefused(hw.code(), hw.errBody()) && hasToolImage(from, sightBody) {
+			// the model takes an image from the user but not in a tool's
+			// output (xiaoyumuxi on Discord, Codex and pi to a DeepSeek
+			// provider: "Only text tool outputs are supported"): it is
+			// asked again at once with the tool's images in a user turn
+			// after it, as every later request to it is, keeping its
+			// place, and doesn't rest
+			s.refuseToolImages(c.p.ID, c.model)
+			try.Fail = failToolImages
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			i--
+			continue
 		}
 		if !hw.passing && !s.sightRefused(c.p.ID, c.model) && imageRefused(hw.code(), hw.errBody()) && hasImage(from, attemptBody) {
 			// the model turned the image away, its list or models.dev
@@ -6223,7 +6374,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					i--
 					continue
 				}
-			} else if _, current := textOnlyBody(from, attemptBody); !current {
+			} else if _, current := textOnlyBody(from, sightBody); !current {
 				// nothing describes them, and the images are a tool's or
 				// an earlier turn's: it is asked again with them omitted
 				// (sightRefused above), keeping its place (aaron0x10 on X)
@@ -7298,7 +7449,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// is booked at it, in the Routing and Usage views, though
 				// the agent's 200 went out before it
 				if named := failedNamed(hw.header, namedStatus([]byte(call.Error))); named >= 400 {
-					call.Status = named
+					// the try too, as a held try's failure is: the last
+					// one was booked 200 with its rests' 429 before it
+					// (#9464)
+					call.Status, try.Status = named, named
 				}
 			}
 		} else if call.Status < 400 {
@@ -12453,6 +12607,22 @@ func saysSomething(ev Event) bool {
 		return true
 	}
 	return false
+}
+
+// shownTo tells whether a client speaking from is shown anything of a
+// card event: a search, a page read, the advisor, an image each have a
+// place in some protocols only, and the others' encoders pass them by.
+// TestShownToIsWhatEncodersDraw holds it to the encoders.
+func shownTo(from provider.Protocol, ev Event) bool {
+	switch ev.Kind {
+	case KSearch:
+		return from != provider.Chat
+	case KFetch, KAdvice:
+		return from != provider.Chat && from != provider.Responses && from != provider.Gemini
+	case KImage:
+		return from == provider.Gemini
+	}
+	return true
 }
 
 // ---- protocol tables --------------------------------------------------------
