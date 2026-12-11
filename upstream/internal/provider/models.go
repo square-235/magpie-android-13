@@ -33,6 +33,7 @@ const manyModels = 24
 // from the vendor itself when there is one, over the models.dev catalog (or,
 // for an account, whatever the agent's own sign-in can see).
 func (p Provider) Available() []catalog.Model {
+	availableBuilt.Add(1)
 	if p.DecideOnly() {
 		return p.decideModels()
 	}
@@ -55,6 +56,10 @@ func (p Provider) Available() []catalog.Model {
 	}
 	return ms
 }
+
+// availableBuilt counts the lists Available built, for the test that a
+// minute's looks at the catalog build each provider's once.
+var availableBuilt atomic.Int64
 
 func (p Provider) available() []catalog.Model {
 	// an OpenCode Go key's list with Zen's free models, which OpenCode
@@ -1129,7 +1134,7 @@ func (p Provider) fetchOne(ctx context.Context) (fetched, error) {
 			// listed as the Gemini API lists them, the key in its header,
 			// and merged like any other protocol's list (#1346)
 			asked[protoBase] = true
-			ms, _, err := catalog.FetchGemini(ctx, protoBase, p.Key, p.listHeadersAt(protoBase))
+			ms, _, err := catalog.FetchGeminiAs(ctx, protoBase, p.Key, p.listHeadersAt(protoBase), p.geminiListAuth(protoBase))
 			if err != nil {
 				if !slices.Contains(errs, err.Error()) {
 					errs = append(errs, err.Error())
@@ -2153,13 +2158,18 @@ func (p Provider) ExposedOf(avail []catalog.Model) []catalog.Model {
 	if p.FreeOnly {
 		return p.FreeOf(settings.Shared(), avail)
 	}
-	// another magpie's list is already the models its user exposed
+	return p.firstMany(avail)
+}
+
+// firstMany is the first manyModels of avail: more than an agent's picker
+// wants. It shows the first slice of the vendor's own list — theirs run
+// newest first — and lets the user pick from the rest; nothing here is
+// compiled in. Another magpie's list is already the models its user
+// exposed, so it is served whole.
+func (p Provider) firstMany(avail []catalog.Model) []catalog.Model {
 	if len(avail) <= manyModels || p.IsRemoteMagpie() {
 		return avail
 	}
-	// More than an agent's picker wants. Show the first slice of the
-	// vendor's own list — theirs run newest first — and let the user pick
-	// from the rest; nothing here is compiled in.
 	return avail[:manyModels]
 }
 
@@ -2169,12 +2179,15 @@ func (p Provider) servable(avail []catalog.Model) []catalog.Model {
 	return slices.DeleteFunc(slices.Clone(avail), func(m catalog.Model) bool { return noAPI(m.ID) })
 }
 
-// NewestInFamily is the models Best in family would serve of avail, the
-// vendor's list (Available), before the first 24 are taken: the newest of
-// each family among those it can be asked for (catalog.BestInFamily),
-// whichever mode is on, so the editor can draw them before it is saved.
+// NewestInFamily is the models Best in family serves of avail, the
+// vendor's list (Available): the newest of each family among those it can
+// be asked for (catalog.BestInFamily), each in its family's place, then
+// the first 24 of them, whichever mode is on, so the editor draws what it
+// will serve before it is saved. The cut is the one ExposedOf makes, so a
+// model the editor marks best is one an agent is given (#9871: a newer
+// GLM the vendor listed last was marked and not served).
 func (p Provider) NewestInFamily(avail []catalog.Model) []catalog.Model {
-	return catalog.BestInFamily(p.servable(avail))
+	return p.firstMany(catalog.BestInFamily(p.servable(avail)))
 }
 
 // FreeOf is the models of avail p marks free (ListsFree): what Free only
@@ -2512,6 +2525,39 @@ func (p Provider) FreeModels() func(model string) bool {
 	}
 }
 
+// keptAvailable is Available, kept across requests with the catalog
+// (keptOf) for p as All gives it. The catalog's entries, the providers
+// each model is listed by (listedBy), each model's free word (keptFree)
+// and AutoVision's pick (KeptExposed) are each kept for the minute, but
+// each built every provider's whole list again for itself: four builds
+// of every list a minute, ~60 MB of a live magpie's 452 MB in 5 minutes.
+// What it gives is shared, so read only; a provider All doesn't give (an
+// editor's draft) asks Available.
+func (p Provider) keptAvailable() []catalog.Model {
+	return keptOf(p.keptKey("available"), func() []catalog.Model {
+		return slices.Clip(p.Available())
+	})
+}
+
+// KeptExposed is Exposed of keptAvailable, for a provider All gave: what
+// it gives is shared, so read only.
+func (p Provider) KeptExposed() []catalog.Model {
+	if p.ServesNone() || p.waitsForPicks() {
+		return nil
+	}
+	return slices.Clip(p.ExposedOf(p.keptAvailable()))
+}
+
+// keptKey is the key of what kind is kept of p (keptOf): its id, key and
+// address, and an account's by who is signed in where.
+func (p Provider) keptKey(kind string) string {
+	key := kind + "\x00" + p.ID + "\x00" + p.Key + "\x00" + p.Chat + "\x00" + p.Responses + "\x00" + p.Anthropic + "\x00" + p.Gemini
+	if a := p.Account; a != nil {
+		key += "\x00" + a.Agent + "\x00" + a.User + "\x00" + a.Plan + "\x00" + a.Home + "\x00" + a.pluginKey
+	}
+	return key
+}
+
 // keptFree is each of p's models' free word by its lowercased id, the
 // first of an id as FreeModel's loop finds it, kept across requests with
 // the catalog (keptOf) for p as the catalog gives it: a load of the
@@ -2519,13 +2565,9 @@ func (p Provider) FreeModels() func(model string) bool {
 // for their savings (/api/groups/savings), and again on the next load.
 // What it gives is shared, so read only.
 func (p Provider) keptFree() map[string]bool {
-	key := "free\x00" + p.ID + "\x00" + p.Key
-	if a := p.Account; a != nil {
-		key += "\x00" + a.Agent + "\x00" + a.User
-	}
-	return keptOf(key, func() map[string]bool {
+	return keptOf(p.keptKey("free"), func() map[string]bool {
 		freeBuilt.Add(1)
-		ms := p.Available()
+		ms := p.keptAvailable()
 		free := make(map[string]bool, len(ms))
 		for _, m := range ms {
 			id := strings.ToLower(m.ID)
@@ -3404,12 +3446,39 @@ func makerListPrice(m string) (catalog.Price, bool) {
 // the user's own, the provider's list and the model's maker's by its own
 // id, and is never another provider's tariff. MakerPrice reads the id as
 // any vendor spells it, with its prefix ("moonshotai/kimi-k3") or not.
+//
+// A model the user said is priced like another from any provider (a "*/"
+// key, the Usage page's Set price…: PriceLike) is costed at that one's
+// maker's price the same way, after the provider's own "same as".
 func SamePriceIn(s settings.Settings, providerID, model string) (catalog.Price, bool) {
-	same := strings.TrimSpace(s.ModelSameAs[providerID+"/"+model])
+	same := SameAsIn(s, providerID, model)
 	if same == "" {
 		return catalog.Price{}, false
 	}
 	return MakerPrice(same)
+}
+
+// SameAsIn is the model whose maker's price providerID's model is costed
+// at when no list prices it (SamePriceIn): the one the user said it is the
+// same as at that provider, else the one they said it is priced like from
+// any provider (PriceLikeIn); "" for neither.
+func SameAsIn(s settings.Settings, providerID, model string) string {
+	if same := strings.TrimSpace(s.ModelSameAs[providerID+"/"+model]); same != "" {
+		return same
+	}
+	return PriceLikeIn(s, model)
+}
+
+// PriceLikeIn is the model the user said a model from any provider is
+// priced like (settings' ModelSameAs at its "*/" key, SetPriceLike): a
+// relay's renamed gemini-4-neon-cc-format at gemini-4-neon's price
+// (Kelen_Yc on X). "" when they said none. It prices only: the model's
+// window, levels and groups stay its own.
+func PriceLikeIn(s settings.Settings, model string) string {
+	if len(s.ModelSameAs) == 0 || strings.TrimSpace(model) == "" {
+		return ""
+	}
+	return strings.TrimSpace(s.ModelSameAs[AnyPriceKey(model)])
 }
 
 // EffectivePrice is what a call to a provider's model costs the user: the
@@ -4497,7 +4566,7 @@ func entriesOf(of func(Provider) bool, off func(pid, model string) bool) []Entry
 			continue
 		}
 		isDecision := p.decisionTest()
-		for _, m := range p.Exposed() {
+		for _, m := range p.KeptExposed() {
 			if off(p.ID, m.ID) { // the user turned it off (#1867)
 				continue
 			}
@@ -4832,7 +4901,7 @@ func listedBy() map[string][]*Provider {
 			continue
 		}
 		pp := &p
-		avail := p.Available()
+		avail := p.keptAvailable()
 		for _, m := range avail {
 			if l := out[m.ID]; len(l) == 0 || l[len(l)-1] != pp { // each once
 				out[m.ID] = append(l, pp)

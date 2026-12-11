@@ -967,7 +967,9 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 			}
 			continue
 		}
-		p := skillPath(t, s.Name)
+		// in the category folder it was brought in from (Hermes,
+		// skill_nested.go), while it has no entry there yet
+		p := homeEntry(t, s, skillPath(t, s.Name))
 		if l.blocked(p) {
 			if !slices.Contains(mine, s.Name) {
 				mine = append(mine, s.Name)
@@ -1795,6 +1797,18 @@ func InstallSkills(input string, paths, agents []string) (*Result, error) {
 // InstallSkillsCtx is InstallSkills whose download, when its probe is
 // gone, ctx stops; once the library's change begins it goes on.
 func InstallSkillsCtx(ctx context.Context, input string, paths, agents []string) (*Result, error) {
+	return installSkillsInto(ctx, input, paths, agents, "")
+}
+
+// InstallSkillsInProjectCtx is InstallSkillsCtx into one project
+// (Kxsg79bEYFP4 on X): the skills go into the library for no agent of
+// their own and into the project at dir for the agents named, in one
+// change (intoProject).
+func InstallSkillsInProjectCtx(ctx context.Context, input string, paths []string, dir string, agents []string) (*Result, error) {
+	return installSkillsInto(ctx, input, paths, agents, dir)
+}
+
+func installSkillsInto(ctx context.Context, input string, paths, agents []string, dir string) (*Result, error) {
 	p, err := cachedProbe(ctx, input)
 	if err != nil {
 		return nil, err
@@ -1803,14 +1817,55 @@ func InstallSkillsCtx(ctx context.Context, input string, paths, agents []string)
 		return nil, ErrCancelled
 	}
 	return installChange(func(l *Library, in *installed) error {
-		if err := installFrom(l, p, paths, agents, true, in); err != nil {
+		give, global, err := l.intoProject(dir, agents)
+		if err != nil {
+			return err
+		}
+		if err := installFrom(l, p, paths, global, true, in); err != nil {
 			return err
 		}
 		// a folder picked whole is followed: its new skills come in with
 		// an update (takesAll)
 		l.tookWhole(p, paths)
+		give(in)
 		return nil
 	})
+}
+
+// intoProject is where an install's skills go. With no dir, to the agents
+// named user-wide, as before. With one, the agents named are the
+// project's: each is checked before anything is installed, the skills go
+// into the library for no agent of their own, and give then adds every
+// skill the install added, had or linked to the project for those agents,
+// beside the agents the project has it for already.
+func (l *Library) intoProject(dir string, agents []string) (give func(*installed), global []string, err error) {
+	if dir == "" {
+		return func(*installed) {}, agents, nil
+	}
+	p := l.project(dir)
+	if p == nil {
+		return nil, nil, fmt.Errorf("no project %s", dir)
+	}
+	var ids []string
+	for _, id := range agents {
+		if ProjectSkillsDir(id) == "" {
+			return nil, nil, fmt.Errorf("magpie knows of no folder %s reads a project's skills from", id)
+		}
+		ids = set(ids, id, true)
+	}
+	if len(ids) == 0 {
+		return nil, nil, errors.New("no agents given for the project")
+	}
+	return func(in *installed) {
+		for _, name := range slices.Concat(in.added, in.had, in.linked) {
+			if p.Skills == nil {
+				p.Skills = map[string][]string{}
+			}
+			for _, id := range ids {
+				p.Skills[name] = set(p.Skills[name], id, true)
+			}
+		}
+	}, []string{}, nil
 }
 
 // installed is what an install did with each skill picked: added, had
@@ -2956,6 +3011,31 @@ type FoundSkill struct {
 	Library string `json:"library,omitempty"`
 	real    string
 	at      string // the entry in the first agent's folder
+	// entries are the agents' entries (Agents, Copies) that are in a
+	// category folder (skill_nested.go), by agent; the others are by
+	// its name in the agent's skills folder
+	entries map[string]string
+}
+
+// entry is the agent t's entry for the found skill f.
+func (f *FoundSkill) entry(t *Target) string {
+	if p, ok := f.entries[t.Agent.ID]; ok {
+		return p
+	}
+	return filepath.Join(t.Skills, f.Name)
+}
+
+// addEntry says where agent id has f, when that is in a category folder.
+func (f *FoundSkill) addEntry(id, name, p, dir string) {
+	if p == filepath.Join(dir, name) {
+		return
+	}
+	if f.entries == nil {
+		f.entries = map[string]string{}
+	}
+	if _, ok := f.entries[id]; !ok {
+		f.entries[id] = p
+	}
 }
 
 func foundSkills(l *Library) []FoundSkill {
@@ -2967,13 +3047,14 @@ func foundSkills(l *Library) []FoundSkill {
 	type place struct {
 		dir, agent string
 		lib        bool
+		nests      bool
 	}
 	places := []place{{dir: skillsDir(), lib: true}, {dir: sharedSkillsDir()}}
 	for _, t := range Targets() {
 		// Claude Desktop's are its own, built in or made there, kept in its
 		// manifest: one brought in would leave it a link it can't read from
 		if t.Skills != "" && !t.indexed() {
-			places = append(places, place{dir: t.Skills, agent: t.Agent.ID})
+			places = append(places, place{dir: t.Skills, agent: t.Agent.ID, nests: nestsSkills(t)})
 		}
 	}
 	// a skill in several agents is compared with the first found, which
@@ -2981,13 +3062,32 @@ func foundSkills(l *Library) []FoundSkill {
 	seen := walked{}
 	for _, pl := range places {
 		es, _ := os.ReadDir(pl.dir)
+		var ns []nestedSkill
 		for _, e := range es {
-			name := e.Name()
+			ns = append(ns, nestedSkill{e.Name(), filepath.Join(pl.dir, e.Name())})
+		}
+		// Hermes's in category folders (skill_nested.go), after those at
+		// the first level, which go first by a name both have: those
+		// Hermes put there itself are its own
+		if pl.nests {
+			bundled := hermesBundled(pl.dir)
+			had := map[string]bool{}
+			for _, n := range ns {
+				had[n.name] = true
+			}
+			for _, n := range nestedIn(pl.dir, true) {
+				if !had[n.name] && !bundled[n.name] {
+					had[n.name] = true
+					ns = append(ns, n)
+				}
+			}
+		}
+		for _, n := range ns {
+			name, p := n.name, n.path
 			// LiveAgent's own, which it makes again in its folder
 			if pl.agent == "liveagent" && slices.Contains(liveAgentBuiltins, name) {
 				continue
 			}
-			p := filepath.Join(pl.dir, name)
 			// Claude Science's own, which it puts back at each start, and
 			// its plugins' (science.go)
 			if isScience(pl.agent) && scienceOwn(p) {
@@ -3017,6 +3117,7 @@ func foundSkills(l *Library) []FoundSkill {
 					f.Shared = p
 				default:
 					f.Agents = append(f.Agents, pl.agent)
+					f.addEntry(pl.agent, name, p, pl.dir)
 				}
 				if linked(p) {
 					f.Link = r
@@ -3028,12 +3129,14 @@ func foundSkills(l *Library) []FoundSkill {
 					f.Shared = p
 				} else if !slices.Contains(f.Agents, pl.agent) {
 					f.Agents = append(f.Agents, pl.agent)
+					f.addEntry(pl.agent, name, p, pl.dir)
 				}
 			case pl.agent == "":
 				// another by that name in the shared folder than the one in
 				// the library's: no agent's, and left as it is
 			case sameTreeIn(seen, p, f.at):
 				f.Copies = append(f.Copies, pl.agent)
+				f.addEntry(pl.agent, name, p, pl.dir)
 			default:
 				f.Others = append(f.Others, pl.agent)
 			}
@@ -3204,7 +3307,7 @@ func importSkill(l *Library, found []FoundSkill, name string) error {
 			if t == nil || t.Skills == "" {
 				continue
 			}
-			e := HomeEntry{Agent: id, Path: filepath.Join(t.Skills, name), Copy: slices.Contains(f.Copies, id)}
+			e := HomeEntry{Agent: id, Path: f.entry(t), Copy: slices.Contains(f.Copies, id)}
 			if to, err := os.Readlink(e.Path); err == nil {
 				e.Link = to
 			} else if to, ok := linkTarget(e.Path); ok {
@@ -3215,7 +3318,7 @@ func importSkill(l *Library, found []FoundSkill, name string) error {
 	}
 	for _, id := range f.Agents { // links to what was moved, or to the folder elsewhere
 		if t := targetByID(id); t != nil {
-			p := filepath.Join(t.Skills, name)
+			p := f.entry(t)
 			if linked(p) {
 				os.Remove(p)
 			} else if _, err := os.Lstat(p); err == nil && src == nil && realDir(p) != realDir(skillDir(name)) {
@@ -3375,7 +3478,7 @@ func removeFound(found []FoundSkill, name string, keep bool) error {
 	var es []entry
 	for _, id := range slices.Concat(f.Agents, f.Copies) {
 		if t := targetByID(id); t != nil && t.Skills != "" {
-			es = append(es, entry{id, filepath.Join(t.Skills, name)})
+			es = append(es, entry{id, f.entry(t)})
 		}
 	}
 	if f.Shared != "" {
