@@ -492,9 +492,10 @@ func turnOf(from provider.Protocol, body []byte) (turn int, within bool) {
 // answer it carries the turn on, and right after the user's own message
 // it leaves that as it was.
 //
-// An image beside the turn's tool results is the result's, as the bridge
-// tells it (match): a client whose tool messages hold text only sends it
-// in a user message after (pi's "Attached image(s) from tool result:").
+// An image beside the turn's tool results, with no words of the user's,
+// is the result's, as the bridge tells it (match, toolsImages): a client
+// whose tool messages hold text only sends it in a user message after
+// (pi's "Attached image(s) from tool result:").
 // It carries the turn on, a turn of the user's own begun none (#5767):
 // counted one, the router re-decided the conversation's account at every
 // image result, and the bridge let the waiting run go under the other
@@ -528,9 +529,9 @@ func turnBegun(req *Request) (turn int, within bool, at turnAt) {
 		case result:
 			within = true
 			results = true
-		case results && withImages(m):
-			// the words beside the images are their caption, as match
-			// reads them; the user's words in a message of no images
+		case results && toolsImages(m):
+			// a tool's images, with no words but pi's heading, as match
+			// reads them; the user's words, with images or without,
 			// begin a turn (saidWithResults)
 			within = true
 		case said:
@@ -603,6 +604,7 @@ func strictKeep(scope, mode string, in http.Header, body, written []byte, cs []c
 		w := pl.left[i]
 		w.Unlisted, w.Capped, w.CapBack = false, 0, nil
 		w.CapAmount, w.CapCount, w.CapUnit = 0, 0, ""
+		w.CapWindow, w.CapOwn, w.CapSpends = "", false, ""
 		pl.left = slices.Delete(slices.Clone(pl.left), i, i+1)
 		back, order = append(back, c), append(order, w)
 	}
@@ -835,7 +837,12 @@ func notAmong(cs, kept []candidate) []candidate {
 // the session's as before, so what is kept of it, and Codex's leadFirst,
 // which reads a lead's stick by its thread id, are as they were.
 func stickKey(scope string, in http.Header, body []byte) string {
-	key := scope + "|" + affinityID(in, body)
+	return stickKeyOf(scope, in, affinityID(in, body))
+}
+
+// stickKeyOf is stickKey of a conversation whose affinityID is id.
+func stickKeyOf(scope string, in http.Header, id string) string {
+	key := scope + "|" + id
 	if sub := subOf(in); sub != "" {
 		key += "|agent:" + sub
 	}
@@ -851,7 +858,11 @@ func stickKey(scope string, in http.Header, body []byte) string {
 // a routing group, or a provider's keys or accounts, set to In order,
 // whose order the user chose (backToFirst).
 func affine(scope, mode string, rotate, spread, inOrder, hoursOver bool, in http.Header, from provider.Protocol, body, written []byte, cs []candidate, pl planned) ([]candidate, planned, *Affinity, string) {
-	key := stickKey(scope, in, body)
+	return affineAt(stickKey(scope, in, body), scope, mode, rotate, spread, inOrder, hoursOver, in, from, written, cs, pl)
+}
+
+// affineAt is affine of the conversation stickKey names key.
+func affineAt(key, scope, mode string, rotate, spread, inOrder, hoursOver bool, in http.Header, from provider.Protocol, written []byte, cs []candidate, pl planned) ([]candidate, planned, *Affinity, string) {
 	a := &Affinity{Mode: mode}
 	a.Turn, a.Within = turnOf(from, written)
 	var st stick
@@ -947,7 +958,7 @@ func affine(scope, mode string, rotate, spread, inOrder, hoursOver bool, in http
 		// for it, which the provider can't read, and the whole prompt is
 		// sent afresh to the provider at the next turn all the same
 		a.Why = "main"
-	case !a.Within && inOrder && mode == "" && backToFirst(cs, pl.order, at, !strings.HasPrefix(scope, provider.GroupPrefix)) && (strings.HasPrefix(scope, provider.GroupPrefix) || cacheHolds(st, cs[at].p)):
+	case !a.Within && inOrder && mode == "" && pl.order[at].PlanPeak == nil && backToFirst(cs, pl.order, at, !strings.HasPrefix(scope, provider.GroupPrefix)) && (strings.HasPrefix(scope, provider.GroupPrefix) || cacheHolds(st, cs[at].p)):
 		// a group set to In order tries its members in the order the user
 		// put them in: a conversation that went to a later member while
 		// the first couldn't take it (a 429, a 5xx, a rest) goes back to
@@ -961,7 +972,10 @@ func affine(scope, mode string, rotate, spread, inOrder, hoursOver bool, in http
 		// the user's own, keep it where it is. A provider's own keys or
 		// accounts routed In order do the same (CryptoSarom on X); only
 		// a cache that would keep it is overridden, so one gone cold or
-		// never written is still told as that
+		// never written is still told as that. One the first is ahead of
+		// only for its plan's peak hours (peak.go) isn't moved off its
+		// cache: sending the whole prompt again to the other plan costs
+		// more than the hours save
 		a.Why = "order"
 	case !a.Within && !inOrder && !rotate && mode == "" && st.stoodIn && backFromStandIn(cs, pl.order, at):
 		// a member listed after another, in a group routed Smart or any

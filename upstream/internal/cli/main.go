@@ -139,6 +139,7 @@ const usage = `magpie — one place to pick every agent's model
   magpie accounts switch-only agy-cli [on|off] picking an Antigravity CLI account signs agy and the Antigravity app in to it; magpie serves no requests on them
   magpie accounts auto-switch agy-cli [on|off] with switch-only on, sign agy in to the next account with room when the one it is on runs low (off by default)
   magpie accounts auto-switch <codex|claude> [on|off]  with switch-only on, sign the agent in to the next account with room when the one it is on runs low (on till turned off)
+  magpie accounts apart claude [on|off]        keep every Claude account in magpie's own folders; Claude Code's sign-in here is never read or switched
   magpie accounts signin <workbuddy|workbuddy-ai> [switch|forget <name>]   the accounts the WorkBuddy app has been signed in to; switch signs the app in to one again, with no request through magpie
   magpie claude-code [install [--yes]|remove]   the Claude Code a Claude subscription runs; install downloads Anthropic's own build, checked against its manifest, for a server or container without one
   magpie plugin [add <package>|rm|update|on|off|login <provider>|logout <provider>]
@@ -404,6 +405,12 @@ var startUp = func() {
 	// names it by the one it has now (#8934)
 	if err := provider.HealRenamed(); err != nil {
 		fmt.Fprintf(os.Stderr, "magpie: renamed providers: %v\n", err)
+	}
+	// Settings' search fetch, which turned DeepSeek's native web tools on
+	// before they had a switch of their own, turns that switch on once
+	// (#9689)
+	if _, err := provider.CarryNativeFetch(); err != nil {
+		fmt.Fprintf(os.Stderr, "magpie: DeepSeek web fetch: %v\n", err)
 	}
 	// the providers and settings read once for every agent's fields, which
 	// the moves below look at (a write among them reads them again)

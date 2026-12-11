@@ -26,7 +26,7 @@ var settingFields = []string{
 	"RefreshEvery", "AutoInclude", "Unlisted", "HiddenDrawers", "HiddenVideomakers", "HiddenAPIModels", "Contexts", "Family",
 	"AccountModels", "AccountModelsAll", "AccountModelsSeen",
 	// on or off
-	"Off",
+	"Off", "OffUntil",
 	// routing
 	"Fallback", "Routing", "Sink", "UseFirst", "NoStandIn", "Affinity", "AgentAccounts",
 	// limits and rests
@@ -39,7 +39,7 @@ var settingFields = []string{
 	"RateReadHours", "KeyRateFactors", "EndpointPriceRates", "BalanceURL", "BalancePath", "BalanceMethod", "QuotaGroups", "NoBalanceProbe", "BalanceToken",
 	"KeyBalanceAuth",
 	// requests
-	"Headers", "ExtraBody", "ReplyHeaders", "PassHeaders", "Searches", "CodexAsSent", "ImageFilesOff", "Flex",
+	"Headers", "ExtraBody", "ReplyHeaders", "PassHeaders", "Searches", "CodexAsSent", "ImageFilesOff", "NativeFetch", "Flex",
 	"UpstreamProviders", "PromptAsWritten", "AdditionalTools", "AdditionalToolsOff", "PassErrors", "StreamOff", "Patience",
 	"Socket", "NativeCompaction", "MagpieUserAgent", "PinUpstream", "Unredacted",
 	// the connection

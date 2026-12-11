@@ -238,6 +238,21 @@ store, which rides the settings part with `LANKey` and `LANKeyID`, so every
 computer holds the same one, and sharing turned on at a second computer takes
 it up rather than making another (`TestLANSharingStaysOnItsComputer`).
 
+A file import (Settings' Import, `magpie restore`) keeps the gateway keys
+and account groups this computer holds that the file has never seen, by id
+or by value, beside the file's (`Parts.KeepKeysHere`, `keysHere` in
+[`backup.go`](../../internal/backup/backup.go)). A key made here may be
+the one another computer's remote-magpie provider sends: EKvan (Discord)
+imported a backup on the computer sharing magpie, and every model the
+other computer sent through it answered 401 for its key. This computer's
+default key stays the default when the file brings none, and is kept as an
+ordinary key when it brings its own. A store here that can't be read stops
+the import before anything is written. Undo and sync leave it off, since
+there a key missing from the store was taken away
+(`TestFileImportKeepsKeysHere`, `TestBackupImportKeepsGatewayKeysHere`,
+`TestRestoreCLIKeepsGatewayKeysHere`). A first sync join still drops this
+computer's default key for the folder's (`keepUnseenGatewayKeys`).
+
 ## Runtime and state
 
 The gateway runs sync every three minutes by default. `SetAuto` can select a
@@ -739,6 +754,10 @@ switch that anyone with the file and the passphrase can use those accounts.
   (EKvan on Discord: WorkBuddy, Huawei Cloud, MiniMax and Qoder;
   `TestImportNamesTheSignInsLeftOnTheOtherComputer`,
   `TestRestoreSignInsNamesARotatingSignInItLeftOut`, `sync-signins.test.cjs`).
+  The lines say they are still signed in where the file was made and name
+  the move below as the way to bring them: the import's line used to ask
+  to sign in "again" (再登录一次), which EKvan read as the import having
+  signed those accounts out on the second computer.
 - **Moved, when picked:** Export's Advanced (shown while the sign-ins are
   ticked, off by default), `moveSignIns` on `/api/backup/export` and
   `magpie backup --move-sign-ins` move those sign-ins instead: the file
@@ -775,6 +794,20 @@ switch that anyone with the file and the passphrase can use those accounts.
   nothing left to move. Imported on two computers, the two race as a copy
   would, which the done line warns of. A sync and an automatic backup
   never move.
+- **Taken from the vendor's app: never moved.** A sign-in that CodeArts'
+  "Use the CodeArts Agent/Desktop on this machine" took from the vendor's
+  app here (its access names `source` `codearts-agent-ide` or
+  `codearts-desktop`, `appSources`) has no refresh token: the plugin
+  renews it by reading that app's store again. Moved, it worked on the
+  second computer until its access ran out, about two hours, and then
+  asked to be signed in to again, while the first had let it go (EKvan on
+  Discord: only CodeArts dropped, while WorkBuddy, Qoder and MiniMax moved
+  fine). `CollectSignIns` names its subscription in `SignIns.Local`
+  rather than `Stay`, `MoveSignIns` leaves it here, and the export's line
+  (`signInsLocal`) and the import's (`SignInsResult.Local`) say to sign in
+  on the other computer with the browser or that computer's app. One
+  moved by an older file is still put in, and named the same way
+  (`TestAppTakenSignInsStay`, `sync-signins.test.cjs`).
 - **Sealed:** a backup or export seals them with the rest of the file. An
   automatic backup, which has no passphrase on a schedule, seals them
   alone (`SealData`) with the passphrase asked for as they are turned on,
@@ -914,6 +947,19 @@ with them (`Parts.AgentFiles`). Back up by itself doesn't carry them.
   the list at the head named and the new backup doesn't use, in the same
   commit, so going back to one file leaves no part behind. Backups up to
   16 MiB stay one file, as before.
+- A blob's name is git's: `blob <size>\0` and the bytes, hashed in the
+  repository's object format (`gitBlobSHA`). GitHub's create-repository
+  form offers SHA-1 (the default) or SHA-256 (a preview, fixed when the
+  repository is made; jack on Discord). A SHA-256 repository names every
+  blob, tree and commit by 64 hex digits, so a write learns the format
+  before naming a blob (`objectFormat`): from GET
+  `/repos/{owner}/{repo}/hash-algorithm` (`hash_algorithm`: `sha1` or
+  `sha256`), else from the branch head's length (40 or 64 hex). A rate
+  limit there, or neither answered, writes nothing. A list of parts names
+  them all in one format, and a read checks each part with the hash its
+  name's length says. Before this, every Git Data API write to a SHA-256
+  repository failed with "GitHub stored a different blob than the one
+  sent".
 - A magpie from before parts opens the list as a backup with version 2
   and no key derivation, and stops with "made by a newer magpie; update
   magpie" — not `ErrCorrupt` or `ErrNotBackup`, so it neither rebuilds
@@ -1138,6 +1184,11 @@ an older magpie as a newer magpie's backup; `TestGitHubPartsDamaged`,
 head (each blob sent once) and an empty repository;
 `TestGitHubSyncLargeLibrary` syncs a library that seals past one request
 to a second computer.
+`TestGitHubSHA256Repository` and `TestGitHubSHA256Sync` run the same
+writes, parts, usage files and a second computer against a SHA-256
+fixture; `TestGitHubObjectFormatFromHead` covers a server without the
+hash-algorithm endpoint, a rate limit on it and an unknown format, and
+`TestGitHubPartsListFormats` a list in each format, mixed or malformed.
 `TestGitHubNotBackup` covers backend-specific recovery
 advice when the repository holds an empty or foreign file.
 `TestGitHubCommitsAs` checks the author and committer of the Contents
