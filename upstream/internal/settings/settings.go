@@ -362,6 +362,14 @@ type Settings struct {
 	// on Discord); off, the default, a word is found inside longer ones too.
 	RedactWordsWhole bool          `json:"redactWordsWhole,omitempty"`
 	RedactRules      []redact.Rule `json:"redactRules,omitempty"`
+	// RedactImagesOff sends the images a request carries as written:
+	// on, the default, the text masking finds in each is covered on this
+	// computer (internal/imgmask; rigentei on X). RedactImagesStrict holds
+	// a request back when an image's text couldn't be read there (no
+	// reader on this system, an image it can't open); off, the default,
+	// such an image goes as written and the request's record says so.
+	RedactImagesOff    bool `json:"redactImagesOff,omitempty"`
+	RedactImagesStrict bool `json:"redactImagesStrict,omitempty"`
 	// RedactActions is what is done with a value of a kind (redact.Hit's
 	// Kind: API_KEY, EMAIL, a rule's own…) other than masking it, where
 	// the user chose: redact.Warn sends it as written and records it,
@@ -461,6 +469,11 @@ type Settings struct {
 	// memory, and the Routing and Gateway pages show none
 	// (gateway/request_text.go). The request archive is apart from it.
 	HideRequestText bool `json:"hideRequestText,omitempty"`
+	// ShowRequestText is Show request content turned on by the user. In
+	// gateway mode request content is off unless they did (TuChuan9527 on
+	// X): a shared gateway's users' prompts aren't the admin's to read
+	// by default, so only a choice made here shows them.
+	ShowRequestText bool `json:"showRequestText,omitempty"`
 	// RequestArchive keeps each call the gateway serves — its headers and
 	// bodies both ways, secrets taken out — in the S3 bucket (or Azure Blob container) sync keeps
 	// its backup in (gateway/archive.go), for looking into a request later.
@@ -742,6 +755,14 @@ type Settings struct {
 	// chain of its own waited that long before it moved on. The account
 	// rests as long either way. Unset, the wait goes out as it is.
 	RetryAfterCap *int `json:"retryAfterCap,omitempty"`
+	// KeepHeldAfter is how many seconds a streamed request magpie holds
+	// back (a try that may still fail over, a wait for a slot or the
+	// minute) waits before its agent is sent the stream's 200 and kept
+	// alive with comments (#1421, LoneFireBlossom). Unset or 0 is
+	// magpie's 3s; -1 never sends them early, so a failure always
+	// reaches the agent as a status. Past it a failure reaches the agent
+	// as the stream's error.
+	KeepHeldAfter *int `json:"keepHeldAfter,omitempty"`
 	// NoAccountDiscovery leaves every agent's sign-in unread (#1535,
 	// MaxHaiCom): no credential file, Keychain item or agent CLI is asked
 	// who is signed in, and no subscription is offered; API-key providers
