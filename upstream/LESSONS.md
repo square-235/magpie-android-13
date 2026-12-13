@@ -170,9 +170,19 @@ content before you rest an account.**
   models were capped too (531dc0aa).
 - 71d2da1f priced Anthropic's 1-hour cache write onto OpenAI models
   (3a30ac87).
+- 46e8212f92 (12-13, v0.1.6350) fixed Antigravity's output figure inside
+  provider.OutputWithin, which every caller shares. A Messages request
+  with no max_tokens was then asked for a quarter of the model's output,
+  OpenRouter's clamp dropped, and dsh, Ante, OpenBot, Kimi, Reasonix and
+  ZCode lost their own rules. It ran "the changed tests" and left the
+  full suite to CI, which went red on five jobs. v0.1.6350 to v0.1.6356
+  shipped it until 6a9b0c266c moved the rule into Antigravity's own list
+  (v0.1.6357).
 - Check the claim about the vendor's behaviour against its source or docs.
   Add a test that another vendor's model is unchanged.
-- Seen 1× (2026-10-05).
+- Before changing a shared helper for one vendor, `grep` its callers and
+  run their packages' tests, not only the tests that changed.
+- Seen 2× (2026-10-05, 2026-12-13).
 
 **A restriction covers every route that reaches the thing it guards.**
 - 46f03154 (#882) held keys to some models. count_tokens and System One's
@@ -1065,7 +1075,17 @@ too.**
 - Reproduce it with the order that fails (the files before it, by
   -run), find the state, then ask what a user's process holds after the
   same calls. Clearing the state in the test alone hides the bug.
-- Seen 1× (2026-12-04).
+- #9470 (12-13): TestReadingKeepsARefusalsRest was red on CI and in the
+  gateway's neighbour run, green alone. Its waitUsed(100) polled
+  Allowances until it said 100, and an earlier test had left 100 there,
+  so it returned before its own reading came back. That reading then
+  saw the next value (80) and weighed it against the 0% another test
+  had left in usedCache.seen, so no renewal was told. c28187541a waits
+  through ReadUsageNow for a reading begun after the ask. A wait helper
+  waits for the event it starts, never for a value: leftover state can
+  already match it. Found by logging the cache's reads in the failing
+  run, not by rerunning.
+- Seen 2× (2026-12-04, 2026-12-13).
 
 **A fake or child process a test starts ends when the test does**, and
 **a timing test leaves room on both sides**, are in the code standards
@@ -1154,6 +1174,16 @@ started under the old one.**
   requestDiskSaves before HOME goes back (bcb683af5).
 - A cleanup registered after `t.TempDir` and `t.Setenv` runs before
   them; that is where a helper waits.
+- 12-14, twice more in internal/agent. fakeWSL reset its listing while
+  a refresh an earlier test's wslDistrosWithin had left in the
+  background was still out; it wrote its empty listing and a fresh time
+  after the reset, so TestWSLAgentIDFound found no distro on macOS CI
+  (#10083, de3f8795ec: the reset waits for it, under the refresh's
+  locks). TestClientsAskNoWSL put wslRun back in one cleanup and let its
+  hung fake go in another registered before it, so wslRun went back
+  while the refresh still read it, a -race red on main (5170ce4cb5).
+  Cleanups run last-first: the one that lets background work go, waits
+  for it, then puts the swapped values back is a single cleanup.
 - Seen 3× (2026-10-17, 2026-11-15, 2026-11-27); moved into the code
   standards' "Whatever a test starts ends when the test does".
 
@@ -1713,6 +1743,16 @@ cause:
 - A cancelled run tests nothing. On 10-14 nine pushes in ten minutes
   cancelled each other's runs, and 3c4b4dc97 never had a run of its own;
   its red showed first at 84f14e555.
+  - 12-13: 74f1ea6683 (#10046) began keeping a one-off ask's session,
+    pushed with the full ./internal/gateway suite "queued, not part of
+    this record". TestClaudeSessionFilesAreRemoved, in another file,
+    still said such a session goes with its run ("a one-off ask's
+    session stayed"). Its first run, at 4d54c2e67c, went red on three
+    jobs; the next four were cancelled by later pushes, so main was red
+    unseen until the review (#10107, ca594667a2). A push without the
+    full suite greps the tests for the behaviour it changes (here
+    "one-off") and reads its own commit's run, or the first finished
+    run after it, to the end.
   - 11-15: main's colour is the Test workflow's. The review loop read
     the Docker workflow's green runs and called main green while Test
     was red at 923cc8747 (macOS step cap at 75m, nothing printed after

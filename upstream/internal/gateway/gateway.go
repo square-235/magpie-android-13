@@ -2937,6 +2937,11 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		// a plugin's list that left it out is read again, as serve reads it
 		p, model, ok = provider.Resolve(id)
 	}
+	if !ok {
+		// a claude-* id no list has is the Claude subscription's, as serve
+		// takes it (provider.ClaudeUnlisted)
+		p, model, ok = provider.ClaudeUnlisted(id)
+	}
 	// a gateway key held to some models (#882) counts no tokens on one it
 	// may not use, as it would be refused serving it
 	askedName := named
@@ -3744,6 +3749,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// narrower one (Kiro asked from China lists no Claude, ajyxqo8 on
 		// Discord): read again, it may be back
 		p, model, ok = provider.Resolve(asked)
+	}
+	if !ok {
+		// a claude-* id no list has: the Claude subscription's account is
+		// asked for it, not answered 404 here, as its list is only what
+		// its Claude Code last fetched (DD on Discord: Mythos 5.2)
+		p, model, ok = provider.ClaudeUnlisted(asked)
 	}
 	// a model the user disabled (#1867) — asked by its id, the model a
 	// sub-agent was put on, a group with every model in it disabled — is
@@ -5291,12 +5302,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// kept and the next try's after it (streamTranslated, #667), so
 		// holding it kept Codex on a Gemini model with nothing at all,
 		// not even response.created, for the whole of its thinking
-		// (LuckymanJC on Discord). DeepSeek's goes as it comes there too
-		// once its member has gone on from its thinking to an answer
-		// thoughtCleanMost times running (holdsThinking, #4512): its
-		// filter refuses after thinking hardly ever, and held, the agent
-		// waited every request's whole thinking out.
-		// Claude's, GPT's and Gemini's go as they come the same way while
+		// (LuckymanJC on Discord). DeepSeek's and Gemini's (#9579) go as
+		// they come there too once their member has gone on from its
+		// thinking to an answer thoughtCleanMost times running
+		// (holdsThinking, #4512): their filter refuses after thinking
+		// hardly ever, and held, the agent waited every request's whole
+		// thinking out.
+		// Claude's and GPT's go as they come the same way while
 		// a refusal after them can still be handed over (hw.over): held,
 		// a group's Claude showed Claude Code its thinking only with its
 		// text, all at once, and never its "thinking with <effort>
@@ -5330,7 +5342,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// a reply stuck in a loop is ended, not let run to its limit
 			// (#1359)
 			hw.loop = &loopGuard{}
-			hw.loopLang = conversationLang(from, body)
+			hw.loopLang = &convLang{from: from, body: body}
 			hw.reloop = reloops < loopReasks && !pass
 		}
 		if firstToken > 0 && (!last || lastCut) && streams && !pass {
@@ -5343,6 +5355,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 		}
 		call.Provider, call.To, call.Usage = c.p.ID, "", Usage{}
+		// Codex is told its usage counts every turn's reasoning when this
+		// model said so last (reasoning_included.go, #9984)
+		claimReasoning(hw, r, agent, from, c)
 		model = c.model
 		lastTried = c.p
 		where = c.p.Where()
@@ -5557,6 +5572,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if want := withinLevels(e, levels); want != e {
 				attemptBody = withEffort(from, attemptBody, want)
 			}
+		}
+		// Codex's Persistent mode, which a group offers for the member
+		// that has it, at its top level to a member that hasn't
+		if isGroup {
+			levels := c.p.Efforts(c.model)
+			if c.p.HasPersistent(c.model) && !slices.Contains(levels, provider.PersistentEffort) {
+				// an OpenAI key's, offered it by magpie's list
+				// (provider.withPersistent): it has it
+				levels = append(slices.Clone(levels), provider.PersistentEffort)
+			}
+			attemptBody = persistentFor(from, attemptBody, levels)
 		}
 		// a member sent fast is, in its vendor's words, where its model
 		// has a fast mode; else it goes as the agent asked
@@ -5950,6 +5976,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			break
 		}
 		hw.settle()
+		if hw.code() > 0 && hw.code() < 400 && !hw.refused {
+			heardReasoning(r, agent, call.Kind, from, c, call.To, call.Usage)
+		}
 		if hw.handedOver {
 			// its refusal came after its reasoning went to the agent: the
 			// next try's stream follows it as the same reply
@@ -8392,7 +8421,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// an OpenAI reasoning model's sampling, which it takes at effort
 		// none alone, left out where OpenAI's rules run
 		// (reasoning_sampling.go, #6388, #7867)
-		body = openAIReasoningSampling(p, to, body)
+		body = openAIReasoningSampling(p, to, body, ownSampling(ctx))
 		// Ark's Flex tier, which the provider is set to, where the body
 		// names no tier of its own (ark_flex.go)
 		body = s.withArkFlex(ctx, p, to, path, body)
@@ -8467,7 +8496,9 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	// (OpenCode's, Cline's, Kilo's) and the user's own header put theirs
 	// on after
 	ua := agentUA(ctx, in)
-	req.Header.Set("User-Agent", userAgentFor(p, ua))
+	// Orca's Codex as the Codex TUI, when the user asked for it; another
+	// magpie is passed on Orca's own (passOnUA) and does as it is set
+	req.Header.Set("User-Agent", userAgentFor(p, orcaUAAsTUI(ua)))
 	if v := mistralAffinity(p, in, conv.Session); v != "" {
 		req.Header.Set(mistralAffinityHeader, v)
 	}
@@ -8602,7 +8633,11 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// "Codex Desktop" not magpie's codex_cli_rs, as a turn relayed to
 		// its own sign-in goes; signing keeps it unless a client is set
 		// in Settings (provider.keepCodexClient, AdamLin on Discord)
-		if o, ua := in.Get("originator"), in.Get("User-Agent"); provider.CodexOwnClient(o, ua) {
+		// Orca's Codex is the Codex TUI's when the user asked for it in
+		// Orca's row (orcaAsTUI), so its name is kept the same way
+		h := http.Header{"Originator": in.Values("originator"), "User-Agent": in.Values("User-Agent")}
+		orcaAsTUI(h)
+		if o, ua := h.Get("originator"), h.Get("User-Agent"); provider.CodexOwnClient(o, ua) {
 			req.Header.Set("originator", o)
 			req.Header.Set("User-Agent", ua)
 		}
@@ -9269,9 +9304,20 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// reasoning off at a level the model turned away before (below), at its
 	// lowest
 	asked := bodyEffort(proto, body)
-	effort := s.fitTaken(p, model, fitFor(p, model, asked))
+	// Codex's persistent, which it sends as the Responses API's
+	// "disabled" (responsesEffort), fitted as one level whatever the word
+	want := asked
+	if strings.EqualFold(strings.TrimSpace(asked), "persistent") || proto == provider.Responses && responsesEffort(asked) == "persistent" {
+		want = "persistent"
+	}
+	effort := s.fitTaken(p, model, fitFor(p, model, want))
 	if offEffort(effort) && s.turnedAway(p, model, effort, proto) {
 		effort = onEffort(p, model)
+	}
+	if effort == "persistent" {
+		// in the API's own word, or the model's strongest where the API
+		// has none (persistentOn)
+		effort = persistentOn(p, model, proto)
 	}
 	if asked != "" && effort != asked {
 		body = withBodyEffort(proto, body, effort)
@@ -10986,6 +11032,12 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			r := *req
 			r.Effort, req = onEffort(p, model), &r
 		}
+		if req.Effort == "persistent" && to != provider.Responses {
+			// Codex's persistent, which only the Responses API can say
+			// (buildResponses): the model's strongest elsewhere
+			r := *req
+			r.Effort, req = persistentOn(p, model, to), &r
+		}
 		if e := s.fitTaken(p, model, req.Effort); e != req.Effort {
 			// at a level the vendor said the model takes (effortClamp)
 			r := *req
@@ -12577,7 +12629,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		s.markThinkingNeeded(p, actual, model, provider.UpstreamNameIn(wiresOf(r.Context()), p.ID, model))
 		return s.translate(w, r, p, from, to, model, body, u)
 	}
-	if col.err != "" && (!saidAnything(col.res.Parts) || col.errSaid != nil) {
+	if col.err != "" && (!saidSomething(col.res.Parts) || col.errSaid != nil) {
 		said := col.err
 		if markAntigravityRefused(w, p, request.System, said) {
 			said += " — " + antigravityHint(request.System)
