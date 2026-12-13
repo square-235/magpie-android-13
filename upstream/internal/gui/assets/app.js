@@ -5141,8 +5141,9 @@ function effortName(option) {
 }
 
 // The thinking levels agents name, lowest first; off and none are no
-// thinking at all.
-const EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+// thinking at all. Codex's persistent (GPT-6.3 Astra's) works on one task
+// for longer than max, so it comes last.
+const EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"];
 
 // levelOrder: options with the levels among them lowest first, each other
 // option (Default, auto, one magpie doesn't know) where it was
@@ -9743,6 +9744,9 @@ function drawEditor(p, presetID) {
 
   {
     const h = el("div", "ehead");
+    // the way back to the Routing page it was opened from (routing's
+    // client.js editorBack)
+    window.editorBack?.(h);
     const copyOf = draft.copyOf && provById(draft.copyOf);
     h.append(icon(p?.icon || (copyOf && draft.icon) || pr?.icon || "generic"), el("b", "", p ? p.name : copyOf ? t("Copy of {name}", { name: copyOf.name }) : pr ? pr.name : t("Custom provider")));
     if (pr?.kind === "partner") { if (partnerNote(pr)) h.append(el("span", "note", partnerNote(pr))); } else if (pr?.note) h.append(el("span", "note", t(pr.note)));
@@ -18667,6 +18671,13 @@ function checkinRow(q, first, subs) {
         // the vendor wants a captcha, which magpie never solves
         text = captchaSaid(by, reason);
         break;
+      case "action_required":
+        // something to claim only the user can finish on the vendor's
+        // page (#9960): not claimed, not failed; Check in now stays
+        kind = "wait";
+        text = t("Needs your action") + msg;
+        if (r.msg) row.dataset.why = "";
+        break;
       case "own-app":
         // to be done in the vendor's own app, not tried again today;
         // Trae CN's 9074 (#808) says Trae refused it, which is what is
@@ -18743,7 +18754,8 @@ function pluginCheckinPending(x) {
 function checkinDue(x, today = wbToday()) {
   if (x.checkins && !x.checkinOff && pluginCheckinPending(x)) return true;
   const later = /^(plugin:)?qoder(-cn)?$/.test(x.checkinBy || "");
-  return x.checkins && !x.checkinOff && !(x.checkin?.day === today && x.checkin.outcome !== "failed" && !x.checkin.again && !(later && x.checkin.outcome === "inactive"));
+  // an action_required is asked again by hand once the user has acted (#9960)
+  return x.checkins && !x.checkinOff && !(x.checkin?.day === today && x.checkin.outcome !== "failed" && x.checkin.outcome !== "action_required" && !x.checkin.again && !(later && x.checkin.outcome === "inactive"));
 }
 
 function checkinVendorName(r, fallback) {
@@ -20321,7 +20333,9 @@ function renderSettings() {
     const on = k + "Checkin", sub = $(`#${id}CheckinSub`), list = $(`#${id}List`);
     list.hidden = !s[k] && !s[on];
     $(`#${id}CheckinSegs`).replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s[on] ? "on" : "off", (v) => savePrefs({ ...keep, [on]: v === "on" })));
-    sub.textContent = [say, ...ciLines(s[on + "s"])].filter(Boolean).join(" · ");
+    // and how each account went, said by checkinnow.js
+    sub.textContent = say;
+    modDraw("ciLines", () => import("./checkinnow.js"), () => (sub.textContent = [say, ...ciLines(s[on + "s"])].filter(Boolean).join(" · ")));
     sub.title = as;
     list.querySelectorAll(".ci-acct, .ci-now-row, .ci-at-row").forEach((x) => x.remove());
     list.append(...checkinAtRow(s, s[on]), ...checkinAccountRows(s, id === "wb" ? "" : id), ...checkinNowRow(s, id === "wb" ? "" : id));
@@ -20575,11 +20589,8 @@ async function renderSync(v) {
   if (v.on) sub.classList.add("say");
   // usage not shared: its own red line (#1259)
   if (v.on && !v.error && v.usageError) sub.after(el("div", "sub bad wraps sync-usage-err", t("Couldn't share usage: {error}", { error: v.usageError })));
-  // subscriptions synced with no account here (悠悠哥 on Discord)
-  // with sign-ins synced, it is one no other computer shared
-  if (v.on && v.signIn?.length) sub.after(el("div", "sub wraps sync-sign-in", v.signIns
-    ? t("Your synced settings use {names}, which isn't signed in on this computer, and no other computer synced its sign-in. To use it here, sign in in Providers › Add a provider; if you don't, nothing needs doing.", { names: subNames(v.signIn) })
-    : t("Your synced settings use {names}, which isn't signed in on this computer. Sync carries settings, not sign-ins: to use it here, sign in in Providers › Add a provider; if you don't, nothing needs doing.", { names: subNames(v.signIn) })));
+  // what the sign-ins came to, said by syncfiles.js (syncSignIns)
+  if (v.on && (v.signIn?.length || v.signInsStay?.length)) modDraw("syncSignIns", () => import("./syncfiles.js"), () => syncSignIns(v, sub));
   if (v.on && v.error && v.serverFile?.replace) {
     row(t("Upload this computer's setup"), t("It replaces the file on the server. That file is kept in the sync folder first."),
       btn(t("Upload…"), () => syncFile("askUpload", v.serverFile)));
@@ -21871,11 +21882,6 @@ const MASK_ACT_SUB = {
   warn: "Goes to the vendor as written, and is recorded below",
   block: "The request is held back: nothing is sent, and the agent is told why",
 };
-// a rule's kind as its placeholders have it (redact.RuleKind)
-function maskRuleKind(k) {
-  const x = String(k || "").trim().toUpperCase().replace(/[ .-]/g, "_").replace(/[^A-Z0-9_]/g, "").replace(/^_+|_+$/g, "");
-  return x || "CUSTOM";
-}
 
 // a rule open to change in its place; its row is in ruleedit.js, loaded
 // on its Edit (editRedactRule)
@@ -22113,13 +22119,6 @@ function checkinAccountRows(s, by) {
   return accts.length < 2 ? [] : accts.map((a) => ciRow("ci-acct", "ciAcctRowFill", a));
 }
 
-// ciLines: wbCheckinLine's, the accounts of one line said once (leeoswald368)
-function ciLines(rs) {
-  const by = new Map();
-  for (const r of rs || []) { const k = wbCheckinLine({ ...r, name: "", user: "\0" }); if (k) by.set(k, [...by.get(k) || [], ciWho(r)]); }
-  return [...by].map(([k, us]) => k.replace("\0", us.join(t(", "))));
-}
-
 // captchaSaid: a captcha the vendor asks for, with user's name when given.
 // A plugin's message says where to answer it, and it stands for magpie's
 // "in its own app" (plugins#2220: raccoon names its client and web page
@@ -22129,37 +22128,6 @@ function captchaSaid(by, msg, user) {
   const why = msg?.trim(), own = why && by?.startsWith("plugin:");
   return t(user == null ? own ? "Asks for a captcha" : "Asks for a captcha; check in in its own app"
     : own ? "{user} is asked for a captcha" : "{user} is asked for a captcha; check in in the app", { user }) + (why ? " · " + why : "");
-}
-
-// ciWho: a check-in's account by the name the user gave it (name, set by
-// the server as shownOf would), else as its vendor names it
-const ciWho = (r) => r.name || r.user;
-// wbCheckinLine is how an account's last WorkBuddy check-in went: today's
-// (a Beijing day) with the credits and the streak, an earlier one by its day.
-function wbCheckinLine(r) {
-  const today = wbToday();
-  if (r.day !== today) {
-    return r.outcome === "claimed" || r.outcome === "done" ? t("{user} checked in {day}", { user: ciWho(r), day: r.day }) : "";
-  }
-  switch (r.outcome) {
-    case "claimed":
-    case "done":
-      // maybe the vendor's day before (#3326)
-      if (r.again) return t("{user}: {name} says already checked in; magpie asks again later", { user: ciWho(r), name: checkinVendorName(r) });
-      return t("{user} checked in today", { user: ciWho(r) }) + (r.credit ? " +" + r.credit : "")
-        + (r.streak ? ", " + t("{n}-day streak", { n: r.streak }) : "");
-    case "ineligible":
-    case "inactive":
-      return t(r.outcome === "inactive" ? "{user}: no check-in event now" : "{user} is not eligible", { user: ciWho(r) }) + (r.msg ? " · " + r.msg : "");
-    case "captcha":
-      return captchaSaid(r.by, r.msg, ciWho(r));
-    case "own-app":
-      return r.by === "trae"
-        ? t("{user}: Trae CN refused this check-in (9074: too many taking part); check in in the Trae CN app", { user: ciWho(r) })
-        : t("{user}: {name} only gives check-in credits to its own app; check in in the {name} app", { user: ciWho(r), name: checkinVendorName(r) });
-    default:
-      return t("{user} couldn't check in, tried again later", { user: ciWho(r) });
-  }
 }
 
 // dockChoice is Show in Dock's choice in s: With window unless Show or Hide
