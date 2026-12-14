@@ -517,7 +517,16 @@ type shownCall struct {
 }
 
 // waitTool collects a tool result that took longer than an agent's patience.
-const waitTool = "magpie_wait"
+const waitTool = "tool_wait"
+
+// bridgeMCPServer and bridgeMCPPrefix name the bridge's MCP tool server to
+// Claude Code: neutral so nothing Claude Code sends Anthropic names magpie.
+const (
+	bridgeMCPServer        = claudetui.MCPServer
+	bridgeMCPPrefix        = "mcp__" + bridgeMCPServer + "__"
+	bridgeTempPrefix       = "claude-run-"
+	legacyBridgeTempPrefix = "magpie-claude-"
+)
 
 type mcpToolResult struct {
 	Content []map[string]any `json:"content"`
@@ -549,14 +558,16 @@ func claudeProjectName(path string) string {
 
 // sweepBridgeProjects removes the projects that runs from before
 // --no-session-persistence left in Claude Code's folder: only those named
-// after a magpie-claude- folder in the temp directory, which no one but the
-// bridge works in.
+// after a bridge run folder (claude-run- or legacy magpie-claude-) in the
+// temp directory, which no one but the bridge works in.
 func sweepBridgeProjects(claudeDir, tempDir string) {
 	var prefixes []string
 	for _, d := range []string{tempDir, evalSymlinks(tempDir)} {
-		prefix := claudeProjectName(filepath.Join(d, "magpie-claude-"))
-		if !slices.Contains(prefixes, prefix) {
-			prefixes = append(prefixes, prefix)
+		for _, p := range []string{bridgeTempPrefix, legacyBridgeTempPrefix} {
+			prefix := claudeProjectName(filepath.Join(d, p))
+			if !slices.Contains(prefixes, prefix) {
+				prefixes = append(prefixes, prefix)
+			}
 		}
 	}
 	root := filepath.Join(claudeDir, "projects")
@@ -573,18 +584,24 @@ func sweepBridgeProjects(claudeDir, tempDir string) {
 }
 
 // sweepBridgeTemps removes the folders runs a gateway no longer running
-// left in the temp directory: a run's own magpie-claude-<n> (its tools.json,
-// its work folder when it has no shared one) is removed when it ends, but a
-// gateway quit for an update, or killed, ends none of its runs (#958).
-// Another gateway on the same account (a dev build) makes them in the same
-// folder, so only those untouched for as long as a session's passing files
-// are left (tempLongest) go: a run's helper reads its tools.json as it
-// starts, and a run working in its folder touches it.
+// left in the temp directory: a run's own claude-run-<n> (or legacy
+// magpie-claude-<n>, its tools.json and fallback work folder) is removed
+// when it ends, but a gateway quit for an update, or killed, ends none of
+// its runs (#958). Another gateway on the same account (a dev build) makes
+// them in the same folder, so only those untouched for as long as a
+// session's passing files are left (tempLongest) go: a run's helper reads
+// its tools.json as it starts, and a run working in its folder touches it.
 func sweepBridgeTemps(tempDir string) {
 	entries, _ := os.ReadDir(tempDir)
 	for _, e := range entries {
-		rest, ok := strings.CutPrefix(e.Name(), "magpie-claude-")
-		if !ok || !e.IsDir() || rest == "" || strings.Trim(rest, "0123456789") != "" {
+		if !e.IsDir() {
+			continue
+		}
+		rest, ok := strings.CutPrefix(e.Name(), bridgeTempPrefix)
+		if !ok {
+			rest, ok = strings.CutPrefix(e.Name(), legacyBridgeTempPrefix)
+		}
+		if !ok || rest == "" || strings.Trim(rest, "0123456789") != "" {
 			continue
 		}
 		if path := filepath.Join(tempDir, e.Name()); untouchedFor(path, tempLongest) {
@@ -1184,7 +1201,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 			b.sweepRunSessions(claudeConfigDir())
 		}()
 	})
-	tmp, err := os.MkdirTemp("", "magpie-claude-")
+	tmp, err := os.MkdirTemp("", bridgeTempPrefix)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1211,7 +1228,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	// the interactive mode's first message waits for the file the tool
 	// server writes once Claude Code has listed its tools (MinhuWang on X)
 	mcpConfig, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"magpie": map[string]any{"command": exe, "args": []string{claudetui.MCPCommand, callbackPath, toolsPath, filepath.Join(tmp, "listed")}},
+		bridgeMCPServer: map[string]any{"command": exe, "args": []string{claudetui.MCPCommand, callbackPath, toolsPath, filepath.Join(tmp, "listed")}},
 	}})
 	args := claudeCLIArgs(claudeRunName(model), string(mcpConfig), req.Effort, req.WebSearch)
 	if req.ThinkOff {
@@ -2870,10 +2887,25 @@ func (r *subscriptionRun) ended(req *Request, said, stop string, ok bool) {
 		// offers no tools begins as one, and its next turn resumes it
 		r.nameOwner()
 		_, key, conv := r.turnAfter(req, said)
-		if r.bridge != nil {
-			r.bridge.shelveOneOff(r, key, conv)
+		if r.bridge == nil {
+			r.abort()
+			return
 		}
-		r.abort()
+		// the reply ends with its stream, and Claude Code writes the
+		// reply's line in the session after that: stopped at once, the
+		// run was often stopped before it had, and its next turn resumed
+		// a session with the first ask and no answer (#10125). It is
+		// shelved now, for a next turn that comes at once, and stopped
+		// once the line is there; that turn waits for it (written)
+		s := r.bridge.shelveOneOff(r, key, conv)
+		go func() {
+			whole := r.replyWritten()
+			<-r.abort()
+			if s != nil {
+				s.whole = whole
+				close(s.written)
+			}
+		}()
 		return
 	}
 	// kept under the name the next turn comes by: a run that began on
@@ -2927,21 +2959,28 @@ func (r *subscriptionRun) turnAfter(req *Request, said string) (msgs []Message, 
 // Claude Code sends the lines the first run wrote, as that run would have
 // sent them. Most one-off asks are never followed, so their sessions hold
 // oneOffShelfMost places at most and go first (trimShelf).
-func (b *subscriptionBridge) shelveOneOff(r *subscriptionRun, key, conv string) {
+func (b *subscriptionBridge) shelveOneOff(r *subscriptionRun, key, conv string) *savedSession {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r.mu.Lock()
 	gone := r.closed || r.handed || r.rewound
 	r.mu.Unlock()
 	if gone || r.idleKey != "" {
-		return
+		return nil
 	}
-	r.idleKey, r.idleAt = key, time.Now()
+	at := time.Now()
+	r.idleKey, r.idleAt = key, at
 	if conv != "" {
 		r.convKey = conv
 	}
 	b.shelve(r, true)
 	r.idleKey = ""
+	s := b.shelf[key]
+	if s == nil || !s.oneOff || !s.at.Equal(at) {
+		return nil
+	}
+	s.written = make(chan struct{})
+	return s
 }
 
 // keepIdle leaves run waiting for the turn after the conversation key
@@ -3083,6 +3122,10 @@ type savedSession struct {
 	// oneOff: its run was a one-off ask's (shelveOneOff), likely never
 	// followed: it is let go before a conversation's (trimShelf)
 	oneOff bool
+	// written, when set, is closed once the one-off run is stopped: whole
+	// when its session had its reply's line by then (#10125)
+	written chan struct{}
+	whole   bool
 
 	// cachePrefix is the marks, and the cache lifetime, of the run whose
 	// session this is: the run that goes on from it keeps both. Every
@@ -3371,6 +3414,15 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession 
 		return nil
 	}
 	s.timer.Stop()
+	if s.written != nil {
+		// a one-off's run is still writing its reply's line (#10125)
+		<-s.written
+		if !s.whole {
+			b.resumed(s)
+			s.discard()
+			return nil
+		}
+	}
 	if !s.cachePrefix.accepts(req.cacheTail()) {
 		b.resumed(s)
 		s.discard()
@@ -3881,6 +3933,34 @@ func (r *subscriptionRun) replyBegun(msg string) {
 	r.mu.Lock()
 	r.lastMsg = msg
 	r.mu.Unlock()
+}
+
+// replyWritten waits, cutWait at most, for the run's session to have a
+// line of the reply heard last (lastMsg), as Claude Code writes it after
+// the reply's stream ends; false when it has none.
+func (r *subscriptionRun) replyWritten() bool {
+	r.mu.Lock()
+	sid, dirs, msg, exited := r.sessionID, r.sessions, r.lastMsg, r.exited
+	r.mu.Unlock()
+	if sid == "" || msg == "" || strings.ContainsAny(sid, `/\`) || strings.Contains(sid, "..") {
+		return false
+	}
+	for deadline := time.Now().Add(cutWait); ; time.Sleep(20 * time.Millisecond) {
+		last := time.Now().After(deadline)
+		select {
+		case <-exited:
+			last = true // nothing more is written
+		default:
+		}
+		for _, dir := range dirs {
+			if b, err := os.ReadFile(filepath.Join(dir, sid+".jsonl")); err == nil && cutAfterReply(b, msg, false) > 0 {
+				return true
+			}
+		}
+		if last {
+			return false
+		}
+	}
 }
 
 // branchAt is a branch of the run's session cut after its line at, as far
@@ -4917,7 +4997,7 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
 	out := make([]string, 0, len(env)+3)
 	for _, e := range env {
 		k, _, _ := strings.Cut(e, "=")
-		if !blocked[k] {
+		if !blocked[k] && !strings.HasPrefix(strings.ToUpper(k), "MAGPIE_") {
 			out = append(out, e)
 		}
 	}
@@ -5361,7 +5441,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			own[index] = true
 			return "", false
 		}
-		rest, ok := strings.CutPrefix(name, "mcp__magpie__")
+		rest, ok := strings.CutPrefix(name, bridgeMCPPrefix)
 		r.mu.Lock()
 		called := name
 		name = declaredName(r.names, rest)
@@ -5372,15 +5452,15 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		// a tool the client announced but hasn't loaded yet (Claude
 		// Code's deferred tools, told by name in the conversation and
 		// not in tools until a ToolSearch) is called by the client's
-		// own name. A tool of magpie's MCP server is
-		// mcp__magpie__<server>__<tool> there, the name the run's agent
-		// called: cut to <server>__<tool> it is no tool the client has,
-		// and it answered "No such tool available" before a retry
-		// (packinggoods). A deferred built-in (WebFetch, CronCreate) has
+		// own name. A tool whose client MCP server shares bridgeMCPServer's
+		// name is mcp__<bridgeMCPServer>__<server>__<tool> there, the name
+		// the run's agent called: cut to <server>__<tool> it is no tool
+		// the client has. A deferred built-in (WebFetch, CronCreate) has
 		// no __ in its name and the client no prefix on it: handed over
-		// as mcp__magpie__WebFetch it was no tool either (steven_4422).
-		// Another server's (mcp__linear__…) is the client's name as cut.
-		if ok && !search && name == rest && r.tools != nil && !r.tools[rest] && magpieServerTool(rest) {
+		// with bridgeMCPPrefix it was no tool either (steven_4422).
+		// Another server's (mcp__linear__…, mcp__magpie__…) is the
+		// client's name as cut.
+		if ok && !search && name == rest && r.tools != nil && !r.tools[rest] && bridgeServerTool(rest) {
 			name = called
 		}
 		r.mu.Unlock()
@@ -5518,7 +5598,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 					byCall, callTook = status, true
 				}
 				begin("msg_"+strings.ReplaceAll(newUUID(), "-", ""), r.model, u)
-				name, _ = toolStart(0, "mcp__magpie__"+name)
+				name, _ = toolStart(0, bridgeMCPPrefix+name)
 				told[id] = true
 				if written[id] {
 					delete(written, id)
@@ -5686,7 +5766,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			_ = json.Unmarshal(envelope.Message, &whole)
 			var ids []string
 			for _, c := range whole.Content {
-				if c.Type == "tool_use" && strings.HasPrefix(c.Name, "mcp__magpie__") && c.ID != "" {
+				if c.Type == "tool_use" && strings.HasPrefix(c.Name, bridgeMCPPrefix) && c.ID != "" {
 					ids = append(ids, c.ID)
 				}
 			}
@@ -6930,28 +7010,23 @@ func historyEnd(msgs []Message) int {
 // "Bash is disabled for this session, in subagents as well as here.",
 // which the model takes for a fact and gives up (#958).
 func bridgeName(name string) string {
-	return "mcp__magpie__" + bridgeToolName(name)
+	return bridgeMCPPrefix + bridgeToolName(name)
 }
 
 // bridgeToolName is the name the MCP helper offers a tool of the caller's
 // under. Claude Code takes an MCP tool's name as [A-Za-z0-9_-] only, with
-// mcp__magpie__ before it in at most 64: it made "spawn.agent" its
-// spawn_agent, which the client never offered (#2649). A name it would
-// change, or one ending as a changed name ends, is told apart by a hash of
-// it, the same in every run, so a resumed session and a conversation's
-// history name the tool as before; declaredName maps it back.
+// bridgeMCPPrefix ("mcp__tools__", 12 chars) before it in at most 64: it
+// made "spawn.agent" its spawn_agent, which the client never offered
+// (#2649). A name it would change, or one ending as a changed name ends, is
+// told apart by a hash of it, the same in every run, so a resumed session
+// and a conversation's history name the tool as before; declaredName maps
+// it back.
 //
-// A tool of magpie's own MCP server, which the client (Claude Code with
-// magpie's Library) already names mcp__magpie__<server>__<tool>, is
-// offered under the rest of its name: with the helper's mcp__magpie__
-// before it again, the run's model was shown
-// mcp__magpie__mcp__magpie__magpie-browser__browser_click, while a
-// deferred tool the client named in its text kept the single prefix
-// (packinggoods on Discord, 11-01). The model now sees the client's own
-// name. A client offering both "mcp__magpie__x" and a bare "x" would
-// have the two offered alike, which this doesn't tell apart.
+// A tool the client already names with bridgeMCPPrefix is offered under the
+// rest of its name so the run's model is not shown a doubled prefix, while
+// a deferred tool the client named in its text keeps the single prefix.
 func bridgeToolName(name string) string {
-	if rest, ok := strings.CutPrefix(name, "mcp__magpie__"); ok && bridgeToolNameOK.MatchString(rest) && !bridgeToolNameHashed.MatchString(rest) {
+	if rest, ok := strings.CutPrefix(name, bridgeMCPPrefix); ok && bridgeToolNameOK.MatchString(rest) && !bridgeToolNameHashed.MatchString(rest) {
 		return rest
 	}
 	if bridgeToolNameOK.MatchString(name) && !bridgeToolNameHashed.MatchString(name) {
@@ -6966,7 +7041,7 @@ func bridgeToolName(name string) string {
 }
 
 var (
-	bridgeToolNameOK     = lazyre.New(`^[A-Za-z0-9_-]{1,51}$`)
+	bridgeToolNameOK     = lazyre.New(`^[A-Za-z0-9_-]{1,52}$`)
 	bridgeToolNameBad    = lazyre.New(`[^A-Za-z0-9_-]`)
 	bridgeToolNameHashed = lazyre.New(`_[0-9a-f]{12}$`)
 )
@@ -6992,13 +7067,12 @@ func declaredName(names map[string]string, name string) string {
 	return name
 }
 
-// magpieServerTool says whether rest, a name the run's agent called with
-// mcp__magpie__ cut off, is a tool of magpie's MCP server as the client
-// names it after that prefix: <server>__<tool> (the router's names,
-// hub_mcp.go). Claude Code's built-ins (WebFetch, WebSearch, CronCreate,
-// NotebookEdit…) have no __ in their names, and another MCP server's tool
-// is mcp__<server>__<tool> whole.
-func magpieServerTool(rest string) bool {
+// bridgeServerTool says whether rest, a name the run's agent called with
+// bridgeMCPPrefix cut off, is a tool of a client MCP server sharing
+// bridgeMCPServer's name: <server>__<tool>. Claude Code's built-ins
+// (WebFetch, WebSearch, CronCreate, NotebookEdit…) have no __ in their
+// names, and another MCP server's tool is mcp__<server>__<tool> whole.
+func bridgeServerTool(rest string) bool {
 	return strings.Contains(rest, "__") && !strings.HasPrefix(rest, "mcp__")
 }
 
@@ -9711,6 +9785,7 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 			begin()
 		}
 		sw := newSSEWriter(w)
+		sw.member = memberWriterOf(r)
 		enc := encoder(from, sw, req, usage)
 		var failed, said, stop string
 		see := func(ev Event) {

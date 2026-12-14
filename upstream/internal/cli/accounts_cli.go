@@ -596,9 +596,15 @@ func untilShort(d time.Duration) string {
 var signInRisks = map[string]string{"antigravity": provider.AntigravityRisk, "agy-cli": provider.AntigravityRisk, "agy-tui": provider.AntigravityRisk,
 	"claude": provider.ClaudeRisk, "workbuddy": provider.WorkBuddyRisk, "workbuddy-ai": provider.WorkBuddyRisk}
 
-// askRisk says id's risk, if it has one, and asks before signing in.
+// askRisk says id's risk, if it has one, and asks before signing in: magpie's
+// own for a subscription it warns about, else the one a plugin's package
+// declares for its provider (provider.PluginSignInRisk, #9171), which can
+// add a warning but never take magpie's away.
 func askRisk(id string) error {
 	risk := signInRisks[id]
+	if risk == "" {
+		risk = provider.PluginSignInRisk(id)
+	}
 	if risk == "" {
 		return nil
 	}
@@ -1116,7 +1122,8 @@ func refreshAccounts(asJSON bool) error {
 func checkinWorkBuddy(asJSON bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	rs := checkinAll(ctx)
+	// what the user left out of Check in all stays out (#9907)
+	rs := checkinAll(provider.ForCheckinAll(ctx))
 	if rs == nil {
 		rs = []provider.WorkBuddyCheckin{}
 	}
