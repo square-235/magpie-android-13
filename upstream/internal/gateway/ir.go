@@ -303,14 +303,19 @@ type Request struct {
 	// video (videoInput): a video of an earlier turn is told of in words
 	// (attachmentText) where it would go as a video block (video_input.go)
 	videoOff bool
-	// audioOn is set on a request built for a plugin's model known to
-	// take audio (takesAudio): a sound given inline goes to it as an audio
-	// block on Messages. Anthropic's own API has none, and a vendor or
-	// relay speaking Messages may turn one away, so to any other it is
-	// told of in words. On Responses it is set for a Codex account's model
-	// that takes audio, which is sent the sound as Codex sends one
-	// (codex_audio.go).
+	// audioOn is set on a request built for a model known to take audio
+	// (takesAudio) on an API that carries a sound (hearsOn): a sound the
+	// user gave inline goes to it as itself. On Messages that is a
+	// plugin's model only, as an audio block: Anthropic's own API has
+	// none, and a vendor or relay speaking Messages may turn one away. On
+	// Responses it is an input_audio with a data: URL in audio_url, as
+	// OpenAI's API and a Codex account read one (codex_audio.go); on Chat
+	// Completions an input_audio in the shape chatAudio names. To any
+	// other model it is told of in words (attachmentText).
 	audioOn bool
+	// chatAudio is how a Chat Completions upstream reads input_audio
+	// (chatAudioOf), set with audioOn on Chat.
+	chatAudio chatAudioShape
 	// serverBlocks is set on a request built for DeepSeek's own Anthropic
 	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
 	// tools wrote in an earlier round (ServerBlock) go back to it as they
@@ -1272,6 +1277,7 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			Data   string `json:"data"`
 			Format string `json:"format"`
 		} `json:"input_audio"`
+		AudioURL string `json:"audio_url"` // Codex's
 	}
 	if len(raw) == 0 || raw[0] != '[' || decodeJSON(raw, &blocks) != nil {
 		return text, nil, nil
@@ -1305,8 +1311,8 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			// a tool's recording, as a Chat user's input_audio is read
 			// (chatParts): left out before, so Gemini answered without
 			// it (Parlevent_ on X)
-			if b.InputAudio.Data != "" {
-				audio = append(audio, Part{Kind: File, MediaType: audioType(b.InputAudio.Format), Data: b.InputAudio.Data})
+			if a, ok := audioPart(b.AudioURL, b.InputAudio.Data, b.InputAudio.Format); ok {
+				audio = append(audio, a)
 			}
 		}
 	}

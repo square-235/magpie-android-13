@@ -687,6 +687,16 @@ says its auto check-in is off. The choice is kept in `checkinOff` in
 (`workbuddy|<uid>`), and set with `POST /api/settings/checkin-account
 {key, on}`.
 
+*Check in all* (the Usage page's, `magpie accounts checkin` and the TUI's
+`c`) can leave a vendor's check-in out, or one of its accounts (#9907):
+*Take part in Check in all*, the last row of each check-in list in the
+provider's editor, is Off/On for one account and, for two or more, a menu
+of the ones it takes. The daily check-in and *Check in now* still check
+them in. The choice is kept in `checkinAllOffBy` (by the check-in's key:
+`workbuddy`, `trae`, `plugin:<provider>`, `relay:<provider>`) and
+`checkinAllOff` (by account, as `checkinOff`), and set with `POST
+/api/settings/checkin-all {by, off, skip}`.
+
 A plugin whose `auth` hook has `checkin` checks its own accounts in the same
 way: once a day while its switch under **Settings → Usage → Plugins** is on,
 with the result on each account's Usage card. A check-in the vendor wants a
@@ -4044,20 +4054,29 @@ asked this way; the update downloads as usual.
 
 ### Plugin links
 
-A plugin's author, or a page that lists plugins, can link to one:
+A plugin's author, a page that lists plugins, or the *Share* button on a
+plugin's detail sheet can link to one:
 
 ```
+https://usemagpie.ai/p/opencode-acme-auth
+https://usemagpie.ai/p/@magpie-community/opencode-zed-auth
+https://usemagpie.ai/p/github/owner/repo
 magpie://plugin?name=opencode-acme-auth
 magpie://plugin?name=%40magpie-community%2Fopencode-zed-auth
+magpie://plugin?name=github%3Aowner%2Frepo
 ```
 
-Opening one brings up magpie's Plugins on the package's sheet: its README,
-publisher, license and *Install*. Nothing is installed until you press
-*Install*. A package magpie's list doesn't have says that nobody at magpie
-has reviewed it. Only an npm package's name is taken (no version, path,
-git repository or URL), and a link that comes within two seconds of the
-last is dropped. `magpie import <link>` prints the package and the
-`magpie plugin add` command for it, and installs nothing.
+Opening a `usemagpie.ai/p/…` share link in a browser automatically launches
+the matching `magpie://plugin?name=…` link (with *Open in magpie* and
+*Download* buttons if the browser needs a click or magpie isn't installed).
+Opening the `magpie://plugin` link brings up magpie's Plugins on the
+plugin's sheet: its README, publisher, license and *Install*. Nothing is
+installed until you press *Install*. A plugin magpie's list doesn't have
+says that nobody at magpie has reviewed it. Only an npm package's name or
+`github:owner/repo` is taken (no version, ref, path, other git host or URL),
+and a link that comes within two seconds of the last is dropped.
+`magpie import <link>` prints the plugin and the `magpie plugin add` command
+for it, and installs nothing.
 
 A plugin's own page asks the same with `magpie.openPlugin(name)`
 ([Pages in the window](https://usemagpie.ai/docs/plugins#pages)).

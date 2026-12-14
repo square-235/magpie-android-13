@@ -1356,12 +1356,20 @@ var wholeTimeout = 2 * time.Minute
 
 func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 	c := &http.Client{Timeout: wholeTimeout}
+	anon := anonymous(ctx)
 	get := func(u string) (*http.Response, bool, error) {
 		req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 		req.Header.Set("User-Agent", "magpie")
+		if anon {
+			resp, err := source.DoOfficial(c, req)
+			return resp, false, err
+		}
 		return doGitHub(req, func(r *http.Request) (*http.Response, error) { return source.DoOfficial(c, r) })
 	}
-	if tooBig.has(src) {
+	// fetchSkillFiles lists and fetches with the user's token: an
+	// anonymous install first has codeload hand the repository out
+	// without one, which it does for a public one only
+	if tooBig.has(src) && !anon {
 		return fetchSkillFiles(ctx, src, name)
 	}
 	resp, _, err := get(tarballURL(src.Repo, src.Ref))
@@ -1369,7 +1377,7 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 		return "", fmt.Errorf("couldn't reach GitHub: %w", err)
 	}
 	token := false
-	if resp.StatusCode == 404 {
+	if resp.StatusCode == 404 && !anon {
 		if t, _ := GitHubToken(); t != "" {
 			resp.Body.Close()
 			ref := ""
@@ -1388,6 +1396,9 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 		if src.Ref != "" {
 			what = src.Repo + " at " + src.Ref
 		}
+		if anon {
+			return "", fmt.Errorf("GitHub has no public %s: the management API installs only what anyone can download", what)
+		}
 		if !token {
 			return "", fmt.Errorf("GitHub has no %s (a private repository installs with a GitHub token that can read it, set in Settings › Network and sharing)", what)
 		}
@@ -1401,6 +1412,10 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 		return "", fmt.Errorf("GitHub is limiting requests from here; try again in a while")
 	case resp.StatusCode != 200:
 		return "", fmt.Errorf("GitHub answered %s", resp.Status)
+	}
+	if anon && tooBig.has(src) {
+		// codeload handed it out to anyone: a public repository
+		return fetchSkillFiles(ctx, src, name)
 	}
 	tmp, err := newDownload()
 	if err != nil {
@@ -1797,7 +1812,9 @@ func cachedProbeFor(ctx context.Context, input, name string) (*Probe, error) {
 	}
 	probes.Unlock()
 	for _, e := range es {
-		if e != nil {
+		// one the user's own token or git fetched may be of a private
+		// repository: an anonymous install fetches it again as anyone
+		if e != nil && !anonymous(ctx) {
 			if _, err := os.Stat(e.tmp); err == nil {
 				return e.p, nil
 			}
@@ -3583,10 +3600,13 @@ func copyDir(from, to string) error {
 		rel, _ := filepath.Rel(from, p)
 		dst := filepath.Join(to, rel)
 		if d.IsDir() {
-			if d.Name() == ".git" && p != from {
+			if p != from && SkipInSkill(d.Name()) {
 				return filepath.SkipDir
 			}
 			return os.MkdirAll(dst, 0o755)
+		}
+		if SkipInSkill(d.Name()) {
+			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			if t, err := os.Readlink(p); err == nil {
@@ -3688,10 +3708,9 @@ func setAside(agent, p string) (string, error) {
 }
 
 // sameTree is whether two skill folders (links followed) hold the same
-// files with the same bytes, leaving aside what Finder or version control
-// keeps in one (.DS_Store, .git) and the mark on magpie's own copy.
-// Two folders unchanged since they were last compared aren't read again
-// (treememo.go).
+// files with the same bytes, leaving aside what isn't part of the skill
+// (SkipInSkill). Two folders unchanged since they were last compared
+// aren't read again (treememo.go).
 func sameTree(a, b string) bool { return sameTreeIn(nil, a, b) }
 
 // walked is the folders one pass has walked (treeOf), for a folder
@@ -3778,7 +3797,7 @@ func treeOf(root string) (tree, bool) {
 			}
 			return nil
 		}
-		if n := d.Name(); n == ".DS_Store" || n == marker || n == ".git" {
+		if p != root && SkipInSkill(d.Name()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
