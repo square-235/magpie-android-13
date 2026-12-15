@@ -583,7 +583,7 @@ func ServedAt(base string) Served {
 // ok is false when it doesn't say (a magpie from before 3b6ca0557, a
 // refusal, no answer in time): unknown, which is never idle.
 func ServedBusy() (n int, ok bool) {
-	c := &http.Client{Timeout: 700 * time.Millisecond}
+	c := SelfClient(700 * time.Millisecond)
 	res, err := c.Get(URL() + "/v1/magpie/concurrency")
 	if err != nil {
 		return 0, false
@@ -785,6 +785,10 @@ type Server struct {
 	// front is Front's handler, built once
 	frontOnce sync.Once
 	front     http.Handler
+	// signedIn is the artifact runtime ServeArtifactSignedIn serves,
+	// built once
+	signedInOnce sync.Once
+	signedIn     http.Handler
 	// handedOff: another magpie serves the port now, and this one's end
 	// waits for its requests in flight to finish (handover.go)
 	handedOff atomic.Bool
@@ -1354,6 +1358,28 @@ func (s *Server) Handler() http.Handler {
 	return socketEntry(s.dumpFirst(retryCapped(s.counted(headerLogged(holdCatalog(corsGuard(callerGuard(routingUntold(readOnlyGuard(mux, keySurfaceGuard(mux, withCaller(keptBodyRequests(keyLimited(remoteHeld(agentHeld(s.keySessions(mux, s.keySlots(mux, mux))))))))))))))))))
 }
 
+// artifactAPIRoutes are an artifact page's runtime (its _api), which
+// routes serves to this computer's browser and ServeArtifactSignedIn to
+// one signed in to magpie web.
+func (s *Server) artifactAPIRoutes(mux interface {
+	HandleFunc(string, func(http.ResponseWriter, *http.Request))
+}) {
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"db", s.artifactDB)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"events", s.artifactEvents)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"live", s.artifactLive)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"publish", s.artifactPublish)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"meta", s.artifactMeta)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"upload", s.artifactUpload)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"assets", s.artifactAssets)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"sample", s.artifactSample)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comments", s.artifactComments)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"tts", s.artifactTTS)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"dictation", s.artifactDictation)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"mcp", s.artifactMCP)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"files", s.artifactFiles)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"shell", s.artifactShellEvents)
+}
+
 // routes are the client APIs, each by its pattern: readOnlyGuard reads
 // which one a request is for, and TestReadOnlyKeyEveryRoute that each is
 // judged for a read-only key.
@@ -1529,20 +1555,7 @@ func (s *Server) routes() *routeMux {
 	// an artifact's page and files, in a sandbox of their own (artifacts_mcp.go)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}", s.artifactPage)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/{path...}", s.artifactPage)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"db", s.artifactDB)
-	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"events", s.artifactEvents)
-	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"live", s.artifactLive)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"publish", s.artifactPublish)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"meta", s.artifactMeta)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"upload", s.artifactUpload)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"assets", s.artifactAssets)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"sample", s.artifactSample)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comments", s.artifactComments)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"tts", s.artifactTTS)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"dictation", s.artifactDictation)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"mcp", s.artifactMCP)
-	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"files", s.artifactFiles)
-	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"shell", s.artifactShellEvents)
+	s.artifactAPIRoutes(mux)
 	mux.HandleFunc("GET "+artifactBlobPath+"{id}", s.artifactBlob)
 	mux.HandleFunc(ImageMCPPath, s.imageMCP)
 	mux.HandleFunc(BrowserMCPPath, s.browserMCP)
@@ -2223,6 +2236,20 @@ func videomakerObjects(r *http.Request) []map[string]any {
 	return out
 }
 
+// MediaPaths is the route the gateway serves each kind of model on that
+// agents don't chat with, by the kind /v1/models?kind= names it: what
+// /v1/models' rows say as native_endpoints, and what the Gateway page shows
+// under each kind (SeraphHsing on X). An image model that takes images is
+// asked on /v1/images/edits too.
+var MediaPaths = map[string]string{
+	provider.KindImage:          "/v1/images/generations",
+	provider.KindVideo:          "/v1/videos",
+	catalog.ServesEmbedding:     "/v1/embeddings",
+	catalog.ServesRerank:        "/v1/rerank",
+	catalog.ServesTranscription: "/v1/audio/transcriptions",
+	catalog.ServesSpeech:        "/v1/audio/speech",
+}
+
 // retrievalObjects are the models of kind's API other than chat, images
 // and video that magpie serves: embedding or rerank models on
 // /v1/embeddings or /v1/rerank (RetrievalModels), text-to-speech or
@@ -2242,14 +2269,12 @@ func videomakerObjects(r *http.Request) []map[string]any {
 // alone, as its chat list is (#2579).
 func retrievalObjects(r *http.Request, kind string) []map[string]any {
 	named := mediaNamer(r)
-	path, ends := "/v1/embeddings", []string{"embeddings"}
+	path, ends := MediaPaths[kind], []string{"embeddings"}
 	switch kind {
 	case catalog.ServesRerank:
-		path, ends = "/v1/rerank", []string{"jina-rerank"}
-	case catalog.ServesSpeech:
-		path, ends = "/v1/audio/speech", nil
-	case catalog.ServesTranscription:
-		path, ends = "/v1/audio/transcriptions", nil
+		ends = []string{"jina-rerank"}
+	case catalog.ServesSpeech, catalog.ServesTranscription:
+		ends = nil
 	}
 	var out []map[string]any
 	for _, l := range retrievalListed(r, kind) {
@@ -3265,7 +3290,7 @@ func (s *Server) handle(from provider.Protocol) http.HandlerFunc {
 			}
 			// Claude Code's own, from another magpie too
 			seen.Set("User-Agent", agentUA(r.Context(), r.Header))
-			provider.SawClient(provider.ClientClaudeCode, seen)
+			provider.SawClient(provider.ClientClaudeCode, seen, nil)
 		}
 		// Codex with magpie as its provider asks for a thread's title
 		// here (#743)
@@ -3694,7 +3719,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		asked = grouped(at(m))
 		move(m, movedStandIn)
 	}
-	if m, why := s.codexMemoryStandIn(r, call.Agent, agent, call.Kind, asked, body); m != "" {
+	if was, why := memoryMovedOf(r); was != "" && was != call.Model {
+		// a Codex memory call the ChatGPT backend's route put on its
+		// conversation's model (codexFollowTo): recorded as asked for the
+		// model it was, and why, as on /v1
+		to := call.Model
+		call.Model = was
+		move(to, why)
+	} else if m, why := s.codexMemoryStandIn(r, call.Agent, agent, call.Kind, asked, body); m != "" {
 		asked = m
 		move(m, why)
 	}
@@ -4767,6 +4799,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		streams = strings.Contains(r.URL.Path, "streamGenerateContent")
 	}
 	gaveWay := map[string]bool{} // keys and accounts that gave way, full, to one free (laneMate, waitMate)
+	// a full member gives way to another member of the group with room,
+	// unless the group waits for it (Group.WaitFull, Goodwu on Discord):
+	// then only another key or account of its own provider takes it, as
+	// for a provider asked by itself
+	spill := isGroup && !g.WaitFull
 	// the slot a request waiting in a full lane took of the key or account
 	// it went to instead (waitMate), for that one's try; given back if it
 	// isn't the one tried next, or when serve ends with it unused
@@ -4979,13 +5016,34 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			handed.release()
 			handed.release = nil
 		}
+		busyHere, busyAt := false, -1
+		if c.p.SessionLimit() > 0 {
+			if convo == "" {
+				convo = capSession(who.agent, r.Header, body)
+			}
+			busyHere, busyAt = s.convoBusy(cands, i, convo)
+		}
 		if handed.release != nil {
 			// it holds a slot of this one already: no giving way
 		} else if staysWithin(aff, c) {
 			// a kept turn's tool result waits for its own lane, below,
 			// not given way: another account would replay the
 			// conversation (#9058)
-		} else if j := s.laneMate(cands, i, isGroup, gaveWay); j > i {
+		} else if busyHere {
+			// its conversation has a request out here, under its
+			// provider's Sessions at once: it waits for this one's lane,
+			// below, not given way to a free account, which it would
+			// then hold too, a new conversation turned away for it
+			// (WhiCCX on X: one conversation an account)
+		} else if busyAt > i {
+			// its conversation has a request out on that key or account
+			// of the provider, under its Sessions at once: it goes there
+			// first, this one keeps its place after it (WhiCCX on X)
+			m := cands[busyAt]
+			cands = slices.Insert(slices.Delete(slices.Clone(cands), busyAt, busyAt+1), i, m)
+			i--
+			continue
+		} else if j := s.laneMate(cands, i, spill, gaveWay); j > i {
 			// its key or account is full, and another of its provider's,
 			// or of its group, has a slot free: that one is asked first,
 			// this one keeps its place after it (#892)
@@ -5891,9 +5949,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// it is a kept turn's tool result, which waits for its
 				// own (staysWithin, #9058)
 				var move func() (bool, time.Time)
-				if !staysWithin(aff, c) {
+				if !staysWithin(aff, c) && !busyHere {
 					move = func() (bool, time.Time) {
-						m, rel, next, ok := s.waitMate(cands, i, isGroup, gaveWay, all)
+						// in a group that waits for a full member, one
+						// that rests meanwhile (failed, out of quota) is no
+						// longer only full: the request may go to any
+						// member with room, as in any group
+						spills := spill
+						if isGroup && !spills {
+							_, spills = restedUntil(c)
+						}
+						m, rel, next, ok := s.waitMate(cands, i, spills, gaveWay, all)
 						if !ok {
 							return false, next
 						}
@@ -6550,6 +6616,22 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// refusal be: nobody else is, and the agent has it now
 				cands = cands[:i+1]
 				last = true
+			} else if safeguardsAUPRefusal(hw.failMsg) {
+				// Anthropic's safeguards/AUP refusal is about the conversation's
+				// content: asking other Claude accounts or Claude channels
+				// (local subscription, remote magpie, Devin, Kiro, Anthropic API)
+				// spreads AUP flags across clean accounts (#10216, oranguice).
+				// Skip every remaining Anthropic/Claude candidate; non-Claude
+				// vendors in the group may still answer under RefusalRetries.
+				wires := wiresOf(r.Context())
+				if last && len(strictLeft) > 0 && hw.mayAskAgain() {
+					left := otherThanAnthropic(strictLeft, c, wires)
+					cands, strictLeft = append(slices.Clip(cands), left...), nil
+				} else {
+					cands = append(cands[:i+1:i+1], otherThanAnthropic(cands[i+1:], c, wires)...)
+					strictLeft = otherThanAnthropic(strictLeft, c, wires)
+				}
+				last = i == len(cands)-1
 			} else if last && len(strictLeft) > 0 && hw.mayAskAgain() {
 				// the last of a strict conversation's own refused it: the
 				// others Strict left out are asked, as a group's members
@@ -6943,8 +7025,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			small, smallW = elsewhereWeighed(small, smallW, c)
 			last = i == len(cands)-1
 		}
-		if !hw.passing && !hw.refused && hw.failed() && imageSizeLimitRefused(hw.code(), hw.errBody()) {
-			// the image is over this model's size cap (#7870): the
+		if !hw.passing && !hw.refused && hw.failed() && imageLimitRefused(hw.code(), hw.errBody()) {
+			// the image(s) are over this model's size or count cap (#7870, #10284): the
 			// provider's other accounts hold the same cap for that model,
 			// so none of them is sent it; another member is asked, and
 			// nobody rests (restAfterMarked)
@@ -7109,8 +7191,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			i--
 			continue
 		}
-		if hw.failed() && !hw.passing && len(unlisted) > 0 && unservedTry(c, hw.code(), hw.errBody()) {
-			unservedBy[c.p.ID+"/"+c.model] = true
+		if hw.failed() && !hw.passing && unservedTry(c, hw.code(), hw.errBody()) {
+			// it doesn't serve the model: remembered, for it to go behind
+			// those that may (lacking)
+			noteLacks(c, time.Now())
+			if len(unlisted) > 0 {
+				unservedBy[c.p.ID+"/"+c.model] = true
+			}
+			if last && len(strictLeft) > 0 && hw.mayAskAgain() {
+				// the one a strict conversation is kept on doesn't serve
+				// the model at all: what it cached is no use to a model it
+				// can't answer, and the others Strict left out are asked,
+				// as for a refusal, rather than the agent told its 404
+				cands, strictLeft = append(slices.Clip(cands), strictLeft...), nil
+				last = false
+			}
 		}
 		if key := c.p.ID + "/" + c.model; unservedBy[key] && hw.failed() && !hw.passing && !hw.turnedAway && !hw.refused && !outgrew &&
 			!slices.ContainsFunc(cands[i+1:], func(x candidate) bool { return x.p.ID+"/"+x.model == key }) {
@@ -7304,7 +7399,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				break
 			}
 		}
-		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !overTry && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
+		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && !overTry && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
 			// nobody else is left: the same one again, after a moment (not
 			// what Antigravity turned away: it turns it away again; nor
 			// once the group's patience is spent; nor an account whose
@@ -7441,6 +7536,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if wait := time.Until(heldBack); wait > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 			}
+		}
+		if last && !hw.passing && hw.failed() && (hw.code() == http.StatusNotFound || unservedTry(c, hw.code(), hw.errBody())) {
+			// a 404 the agent is told, with the reason no one else was
+			// asked (DD on Discord: two, and nothing in app.log said why)
+			log.Printf("gateway: %s answered %s %d, and it went to the agent: %s", c.label(), cmp.Or(c.model, "(no model)"), hw.code(), notPassedOn(cands[:i+1], all, strictLeft, len(pl.left), time.Now()))
 		}
 		if hw.refused && !hw.passing && from == provider.Anthropic && hw.handBack() {
 			// nobody is left, and the agent speaks Anthropic's Messages:
@@ -8294,12 +8394,21 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 	// each learned once, and the thinking blocks Claude says were signed
 	// for another conversation or account (thinking_bound.go)
 	for range 3 {
-		if err != nil || to != provider.Anthropic || res.StatusCode != http.StatusBadRequest && res.StatusCode != http.StatusUnprocessableEntity {
+		if err != nil || to != provider.Anthropic {
+			return res, err
+		}
+		// a bridge to Gemini may refuse a system block that isn't text
+		// with a 500 (anthropic_shapes.go): read in those words alone
+		bridged := res.StatusCode == http.StatusInternalServerError
+		if res.StatusCode != http.StatusBadRequest && res.StatusCode != http.StatusUnprocessableEntity && !bridged {
 			return res, err
 		}
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		res.Body.Close()
 		res.Body = io.NopCloser(bytes.NewReader(b))
+		if bridged && !systemTextOnly.Match(b) {
+			return res, nil
+		}
 		sent := s.withoutRefusedShapes(p, body)
 		betas := len(s.refuseBetas(p, b)) > 0
 		shapes := s.refuseShapes(p, b, body)
@@ -8599,8 +8708,17 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 			req.Header.Set("User-Agent", ua)
 			seen.Set("User-Agent", ua)
 		}
-		if codexNamed(in) {
-			provider.SawClient(provider.ClientCodex, seen)
+		if codexNamed(in) && in.Get("X-Openai-Subagent") == "" {
+			// a turn of the conversation, not a call Codex makes for
+			// itself (callKind), and the client_metadata of its body,
+			// which a relay that serves Codex alone can ask for too
+			var meta []byte
+			if to == provider.Responses {
+				if v, found, ok := topMember(body, "client_metadata"); found && ok {
+					meta = v
+				}
+			}
+			provider.SawClient(provider.ClientCodex, seen, meta)
 		}
 	}
 	if p.IsRemoteMagpie() && codexTurnHeaders(in) {
@@ -9233,6 +9351,9 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// away, as the thinking part it takes (#494)
 			body = mistralThinking(body)
 			body = mistralImageLimit(body)
+			// and without the OpenAI fields its schema has no room for,
+			// store first (CyberCaius on Discord, DeepSeek Harness)
+			body = mistralChatFit(body)
 		}
 		if isKimi(p, proto) {
 			// another vendor's reasoning_details (MiMo's, with a stream's
@@ -9467,6 +9588,13 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	var named map[string]nsTool
 	if proto == provider.Responses && !sealsItsOwn(p) {
 		named = namespacedIn(body)
+	}
+	// a call a relay's model made to a tool the client declared custom
+	// (Pi's codemode, Codex's apply_patch), given back as a function call
+	// by a relay that offered it as one, goes back as the custom tool's
+	// call (customsIn)
+	if proto == provider.Responses {
+		named = customsIn(named, body)
 	}
 	// a ChatGPT account is given a declared tool whose name its backend
 	// refuses under another; a call to it goes back by the agent's
@@ -10783,6 +10911,21 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			}
 			return res.StatusCode, msg, true
 		}
+		if chatThoughtEmpty(proto, sniff.tail.thought, sniff.tail.hasUsage, sniff.u.Stop) &&
+			!sniff.tail.said() && replyCheck(r.Context()) == nil {
+			// reasoned and counted usage, yet emitted no text or tool call and
+			// stopped cleanly (#7446): drop the held end and say the empty
+			// reply's error in its place, [DONE] after
+			msg := emptyReplyFailed(p.Name, sniff.u)
+			holdTail, heldTail = false, nil
+			dropHalf()
+			w.Write(append(apart(), streamFailure(provider.Chat, msg)...))
+			w.Write([]byte("data: [DONE]\n\n"))
+			if f != nil {
+				f.Flush()
+			}
+			return res.StatusCode, msg, true
+		}
 		// not a void, or a short probe's answer: the end goes as it came
 		holdTail = false
 		if _, err := write(heldTail); err != nil {
@@ -10803,12 +10946,22 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		if json.Unmarshal(heldBody, &v) == nil && v.Usage != nil {
 			spent = v.Usage.CompletionTokens
 		}
-		if cutVoid(upstreamStop(heldBody), !sniff.tail.said(), spent, capped) &&
+		stop := upstreamStop(heldBody)
+		if cutVoid(stop, !sniff.tail.said(), spent, capped) &&
 			replyCheck(r.Context()) == nil {
 			if capped <= 0 {
 				s.noteVoid(p, model, spent)
 			}
 			msg := cutVoidFailed(p.Name, capped)
+			return writeError(w, proto, 502, msg), msg, true
+		}
+		if chatThoughtEmpty(proto, sniff.tail.thought, sniff.tail.hasUsage, stop) &&
+			!sniff.tail.said() && replyCheck(r.Context()) == nil {
+			eu := sniff.u
+			if eu.Output == 0 {
+				eu.Output = spent
+			}
+			msg := emptyReplyFailed(p.Name, eu)
 			return writeError(w, proto, 502, msg), msg, true
 		}
 		w.WriteHeader(res.StatusCode)
@@ -11338,6 +11491,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			// extra_forbidden (#4906)
 			body = mistralThinking(body)
 			body = mistralImageLimit(body)
+			body = mistralChatFit(body)
 		}
 		if to == provider.Responses && !keepsLoneNone(p) {
 			// the "none" buildResponses keeps for a request that turned
@@ -11419,6 +11573,12 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			// thinkingConfig can, and loses minimal and xhigh
 			fctx = provider.WithEffort(ctx, req.Effort)
 		}
+		if p.IsPlugin() && to == provider.CodeAssist && !p.AsksWhole() && streamsGeminiArgs(sent, model) {
+			// the client asked for its call arguments in pieces (#9072):
+			// the plugin's fetch knows where its Gemini request goes, and
+			// asks for them only of Vertex AI (gcp-ai's project endpoint)
+			fctx = provider.WithStreamedArgs(fctx)
+		}
 		// the name it goes out as, for ${modelProvider} and ${modelName}
 		// in the user's headers (modelparts.go)
 		fctx = provider.WithSentName(fctx, p.ID, wire)
@@ -11457,6 +11617,10 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		res.Body.Close()
 		res.Body = io.NopCloser(bytes.NewReader(b))
+		if inCompaction(ctx) && summaryTurnLimited(res.StatusCode, b) {
+			// Let codexCompact summarize locally before changing the request shape.
+			return res, to, nil
+		}
 		if filledOutput && outputFieldRefused(res.StatusCode, b) {
 			// the model's own limit, filled in, turned away (a list or
 			// models.dev saying more than the vendor takes): asked again
@@ -12172,6 +12336,14 @@ var leadingRejectedOptionalField = lazyre.New("(?i)^\\s*([a-z_]+)\\s+is\\s+(?:un
 // another field's value named so is that value's refusal (#9114).
 var valueRejectedForField = lazyre.New("(?i)['\"\\x60][^'\"\\x60]{0,64}['\"\\x60]\\s+is\\s+(?:unsupported|not supported)\\s+for\\s+['\"\\x60]([a-z_]+)['\"\\x60]")
 
+// extraInputsField is a field named before Pydantic's "Extra inputs are
+// not permitted", as a line of its own: Mistral's "store: Extra inputs are
+// not permitted" (code 3051, CyberCaius on Discord), a "body.store: …", or
+// Pydantic's own "store\n  Extra inputs are not permitted [type=…]". Only
+// a bare name at a line's start, or after a "; " between errors, so a
+// nested field's ("messages.1.store: …") is not taken for the top-level one.
+var extraInputsField = lazyre.New("(?im)(?:^|;)\\s*(?:body\\.)?([a-z_]+)(?:[ \\t]*:[ \\t]*|[ \\t]*\\r?\\n[ \\t]*)extra inputs are not permitted\\b")
+
 // unsupportedFieldList is a vendor naming one or more fields it won't take
 // after a colon: Poe's "This bot does not support these request fields:
 // google" (#7821), or NVIDIA NIM's "Unsupported parameter(s)" (#6132).
@@ -12255,6 +12427,11 @@ func unsupportedOptionalField(fault any, field string) bool {
 		if match := leadingRejectedOptionalField.FindStringSubmatch(v); match != nil && match[1] == field {
 			return true
 		}
+		for _, match := range extraInputsField.FindAllStringSubmatch(v, -1) {
+			if match[1] == field {
+				return true
+			}
+		}
 	case []any:
 		for _, item := range v {
 			if unsupportedOptionalField(item, field) {
@@ -12275,6 +12452,7 @@ func unsupportedOptionalField(fault any, field string) bool {
 			return false
 		}
 		param, _ := v["param"].(string)
+		param = strings.TrimPrefix(param, "body.")
 		if param != "" && param != field {
 			return false
 		}
@@ -12511,6 +12689,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 	if from == provider.Chat || from == provider.Anthropic || from == provider.Gemini {
 		r = r.WithContext(context.WithValue(r.Context(), translatedSocketInputKey{}, true))
 	}
+	r = r.WithContext(context.WithValue(r.Context(), rebuiltSocketInputKey{}, true))
 	if from == provider.Responses && hasUnportableCurrentImage(body) {
 		msg := "input_image without image_url cannot be translated; send an image_url or use a native Responses route"
 		return writeError(w, from, 400, msg), msg
@@ -12775,9 +12954,10 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		msg := p.Name + ": " + errEndedShort.Error()
 		return writeError(w, from, 502, msg), msg
 	}
-	// a Chat reply that said nothing and never gave a finish_reason is
-	// empty too, as streamTranslated has it (28b8244d4)
-	if (empty || repliesCounted(actual) && uncounted(col.res.Usage) || cutVoidAt(actual) && col.res.Stop == "") && !saidAnything(col.res.Parts) && answersNothing(col.res.Stop) {
+	// a Chat reply that said nothing and never gave a finish_reason — or only
+	// reasoned with counted usage and stopped cleanly (#7446) — is empty too,
+	// as streamTranslated has it (28b8244d4)
+	if (empty || repliesCounted(actual) && uncounted(col.res.Usage) || cutVoidAt(actual) && col.res.Stop == "" || chatThoughtEmpty(actual, tail.thought, tail.hasUsage, col.res.Stop)) && !saidAnything(col.res.Parts) && answersNothing(col.res.Stop) {
 		msg := emptyReplyFailed(p.Name, col.res.Usage)
 		return writeError(w, from, 502, msg), msg
 	}
@@ -12867,6 +13047,20 @@ func uncounted(u Usage) bool {
 // safety filter (told as a refusal, #248).
 func answersNothing(stop string) bool {
 	return stop != "length" && stop != "filter"
+}
+
+// chatThoughtEmpty tells whether a Chat reply that carried reasoning and
+// counted usage, yet emitted no text or tool call and stopped cleanly, is
+// an empty reply (#7446). stop is the upstream's own finish_reason
+// (passthrough) or the translated one (streamTranslated, translate): a
+// cut at its length, a filter's refusal ("content_filter", InternLM's
+// "sensitive", every filterReasons word) and an "error" are no clean
+// stop, and say why themselves (endsEmptyChat). A refusal after shown
+// reasoning goes to the next candidate (refusalHandover), or to the
+// agent as the vendor's own when no one else is left, not as an empty
+// reply. Replies that reasoned without counting usage stay #6712's rule.
+func chatThoughtEmpty(proto provider.Protocol, thought, hasUsage bool, stop string) bool {
+	return proto == provider.Chat && thought && hasUsage && endsEmptyChat(stop) && answersNothing(stop)
 }
 
 // cutVoidTokens is a short probe's worth of output tokens. A reply capped
@@ -13060,6 +13254,15 @@ func requiredAllowlist(proto provider.Protocol, body []byte) bool {
 // buildFor is build for p: Vertex AI's Gemini request has the model in its
 // path, and its own thinking and signatures (buildVertex).
 func buildFor(p provider.Provider, proto provider.Protocol, r *Request, model string) ([]byte, error) {
+	if r.streamFunctionCallArguments && proto == provider.Gemini &&
+		(p.AsksWhole() || (!p.IsVertex() && (provider.HostOf(p.Base(provider.Gemini)) == aiStudioHost || p.VendorHost() == aiStudioHost))) {
+		// askedWhole changes streamGenerateContent to generateContent, and
+		// Google's Gemini API (AI Studio) does not support
+		// streamFunctionCallArguments (Vertex AI only).
+		c := *r
+		c.streamFunctionCallArguments = false
+		r = &c
+	}
 	if proto == provider.Gemini && p.IsVertex() {
 		return buildVertex(r, model)
 	}
