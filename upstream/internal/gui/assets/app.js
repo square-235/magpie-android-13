@@ -1254,7 +1254,7 @@ const menuCount = (a) => Math.min(a.models.shown, a.models.menu || 1 / 0);
 // for them until it is on magpie too (menuConnect; BoYanZh on Discord).
 function menuInSaid(a) {
   const v = { n: menuCount(a), agent: a.name, menu: a.menuIn };
-  const s = [t(a.menuOff ? "{menu} is off in {agent} · turn it on there to use magpie's {n} models" : a.menuConnect ? "Connect {menu} to magpie first · until then the models in {agent}'s {menu} menu answer /login" : "Connected · {n} models in {agent}'s {menu} model menu", v)];
+  const s = [t(a.menuOff ? "{menu} is off in {agent} · turn it on there to use magpie's {n} models" : a.menuConnect ? "Connect {menu} to magpie first · until then the models in {agent}'s {menu} menu answer /login" : "{n} models in {agent}'s {menu} model menu", v)];
   if (a.menuOff && a.menuConnect) s.push(t("connect {menu} to magpie too", v));
   // a WSL distro's Paseo runs that distro's Codex
   const w = a.id.slice(kindOf(a).length);
@@ -1266,11 +1266,11 @@ function menuInSaid(a) {
 }
 
 function connectSaid(a) {
-  if (!a.wired) return t("Not connected · {agent} uses its own settings", { agent: a.name });
+  if (!a.wired) return t("{agent} uses its own settings", { agent: a.name });
   // no more than its menu takes (Antigravity's 32, 0xBCD18E on X)
-  if (menuFromList(a)) return a.menuIn ? menuInSaid(a) : t("Connected · {n} models in {agent}'s model menu", { n: menuCount(a), agent: a.name });
+  if (menuFromList(a)) return a.menuIn ? menuInSaid(a) : t("{n} models in {agent}'s model menu", { n: menuCount(a), agent: a.name });
   const at = PICKS_IN[kindOf(a)];
-  return at ? t("Connected · pick magpie's models with {cmd} in {agent}", { cmd: at, agent: a.name }) : t("Connected · magpie's models are in {agent}'s model list", { agent: a.name });
+  return at ? t("Pick magpie's models with {cmd} in {agent}", { cmd: at, agent: a.name }) : t("magpie's models are in {agent}'s model list", { agent: a.name });
 }
 
 // menuOf: b opens a menu, closed now
@@ -1287,7 +1287,7 @@ function libSwitch(cls, on, label) {
 }
 function connectSwitch(a) {
   const s = libSwitch("ag-conn", a.wired, t("Connect {agent} to magpie", { agent: a.name }));
-  s.title = a.wired ? t("Connected · switch off to put back what {agent} had before magpie", { agent: a.name }) : t("Switch on and {agent}'s model list gets magpie's models", { agent: a.name });
+  s.title = a.wired ? t("Switch off to put back what {agent} had before magpie", { agent: a.name }) : t("Switch on and {agent}'s model list gets magpie's models", { agent: a.name });
   // the list opened from a failed connect, drawn again while it is open
   if (!a.wired) holdAgentModels(a, s);
   s.onclick = async (e) => {
@@ -1389,7 +1389,7 @@ const CONNECT_COST = {
 };
 // what turning it on changes in it, said before
 const CONNECT_BEFORE = {
-  "claude-desktop": "Not connected · on magpie, Claude Desktop opens a separate profile: chats and projects from your Anthropic sign-in stay, and are back when you turn it off",
+  "claude-desktop": "On magpie, Claude Desktop opens a separate profile: chats and projects from your Anthropic sign-in stay, and are back when you turn it off",
 };
 // read the list only at start (agent.Stale)
 const STARTS_WITH = new Set(["codex", "claude"]);
@@ -1440,19 +1440,19 @@ const STALE_HOW = {
 
 // the folded row's words for one kind of copy left; more are counted (#1374)
 const STALE_SHORT = {
-  app: "Connected · quit and reopen the {agent} app",
-  ide: "Connected · reload the editor's window",
-  daemon: "Connected · restart {agent}'s app-server",
-  embedded: "Connected · reopen {app}",
-  cli: "Connected · restart {agent} in the terminal",
+  app: "Quit and reopen the {agent} app",
+  ide: "Reload the editor's window",
+  daemon: "Restart {agent}'s app-server",
+  embedded: "Reopen {app}",
+  cli: "Restart {agent} in the terminal",
 };
 function staleSaid(a) {
   const copies = a.staleCopies || [];
-  if (!copies.length || copies.some((c) => !STALE_HOW[c.kind])) return { text: t("Connected · takes effect once {agent} is reopened", { agent: a.name }) };
+  if (!copies.length || copies.some((c) => !STALE_HOW[c.kind])) return { text: t("Takes effect once {agent} is reopened", { agent: a.name }) };
   // each copy whole, with its start, for the hover where the words are cut
   const title = copies.map((c) => t(STALE_HOW[c.kind][0], { agent: a.name, when: ago(c.since), app: c.app || "" }).replace("{cmd}", STALE_HOW[c.kind][1] || "")).join("\n");
   const kinds = new Set(copies.map((c) => c.kind + "\0" + (c.app || "")));
-  if (kinds.size > 1) return { text: t("Connected · {n} copies of {agent} to reopen", { n: copies.length, agent: a.name }), title };
+  if (kinds.size > 1) return { text: t("{n} copies of {agent} to reopen", { n: copies.length, agent: a.name }), title };
   return { text: t(STALE_SHORT[copies[0].kind], { agent: a.name, app: copies[0].app || "" }), title };
 }
 
@@ -1486,27 +1486,27 @@ function connectLine(a, kind) {
     if (a.through) say(t("On magpie through the {app} app · goes off only with it", { app: a.through }), "on");
     // through magpie only for failover (#1385): the line says so
     else if (a.failover) {
-      say(t("Not connected · goes through magpie only to fail over to your other ChatGPT accounts"));
+      say(t("Goes through magpie only to fail over to your other ChatGPT accounts"));
       words.title = t("magpie set openai_base_url in {agent}'s config.toml, so a request the ChatGPT account {agent} is signed in to has no allowance for goes on to your other ChatGPT accounts on in magpie. {agent} keeps to its own models. To stop it, tick Only switch {agent}'s sign-in under Providers › ChatGPT, or switch those accounts off; connecting {agent} adds magpie's models.", { agent: a.name });
     }
-    else if (sw?.p.switchOnly) say(t("Not connected · switching accounts only"));
-    else if (kindOf(a) === "agy") say(t("Not connected · once connected, start it with magpie's command"));
+    else if (sw?.p.switchOnly) say(t("Switching accounts only"));
+    else if (kindOf(a) === "agy") say(t("Once connected, start it with magpie's command"));
     // with Claude Magpie made, connecting wires it, not the user's own Desktop (desktopSets; xMopf7RF on X)
-    else if (a.isolated?.on) say(t("Not connected · connecting puts Claude Magpie on magpie; your own Claude Desktop stays signed in with Anthropic"));
+    else if (a.isolated?.on) say(t("Connecting puts Claude Magpie on magpie; your own Claude Desktop stays signed in with Anthropic"));
     // Claude Magpie's Code tab folder, the tab on magpie through Claude Magpie (agent.DesktopTwinCode; xMopf7RF on X)
     else if (a.twinCode) say(t("On magpie through Claude Magpie"), "on");
     else if (CONNECT_BEFORE[kindOf(a)]) say(t(CONNECT_BEFORE[kindOf(a)]));
-    else if (src === "sub") say(t("Not connected · now on its Claude subscription"));
-    else if (src === "chatgpt") say(t("Not connected · now signed in with ChatGPT · OpenAI's models stay available once connected"));
-    else if (src === "key") say(t("Not connected · now on an API key of its own"));
+    else if (src === "sub") say(t("Now on its Claude subscription"));
+    else if (src === "chatgpt") say(t("Now signed in with ChatGPT · OpenAI's models stay available once connected"));
+    else if (src === "key") say(t("Now on an API key of its own"));
     else if (src.startsWith("providers:")) {
       const n = src.slice(10);
-      say(t(n === "1" ? "Not connected · now has 1 provider of its own" : "Not connected · now has {n} providers of its own", { n }));
+      say(t(n === "1" ? "Now has 1 provider of its own" : "Now has {n} providers of its own", { n }));
     }
     // runs other agents on their own settings (Orca's Codex and Claude
     // Code), so it switches with them (agent.Runs, eerttreeeert on X)
-    else if (runs) say(t("Not connected · switches on and off with {agents}, which it runs", runs));
-    else say(t("Not connected · {agent} uses its own settings", { agent: a.name }));
+    else if (runs) say(t("Switches on and off with {agents}, which it runs", runs));
+    else say(t("{agent} uses its own settings", { agent: a.name }));
     if (sw) line.append(sw.button);
     if (a.appRestart) line.append(appRestart(a));
     return line;
@@ -1525,7 +1525,7 @@ function connectLine(a, kind) {
   // an app that takes magpie's file once it is chosen and approved there, its key typed in (agent.ChosenIn: Infinitary)
   const c = a.chosenIn;
   if (c) {
-    say(t("Connected · choose this file in {agent}'s {where} and approve it there", { agent: a.name, where: c.where }), "why");
+    say(t("Choose this file in {agent}'s {where} and approve it there", { agent: a.name, where: c.where }), "why");
     // in the words, so they wrap with them in a narrow window (ag-stale-copy's inline buttons)
     words.className += " ag-stale-copy";
     for (const [k, v, w] of [["Copy file path", c.path, "Path"], ["Copy key", c.key, "Key"]]) {
@@ -1549,7 +1549,7 @@ function connectLine(a, kind) {
     return line;
   }
   if (a.appRestart) {
-    say(t("Connected · restart {agent} to use it", { agent: a.name }), "wait");
+    say(t("Restart {agent} to use it", { agent: a.name }), "wait");
     line.append(appRestart(a));
     return line;
   }
@@ -1557,11 +1557,11 @@ function connectLine(a, kind) {
   // switched (AGI_on_the_way on X)
   if (a.usedUp) {
     const o = a.usedUp;
-    say(o.until ? t("Connected · ChatGPT allowance used up until {when}", { when: resetClock(new Date(o.until)) }) : t("Connected · ChatGPT allowance used up until the reset"), "wait");
+    say(o.until ? t("ChatGPT allowance used up until {when}", { when: resetClock(new Date(o.until)) }) : t("ChatGPT allowance used up until the reset"), "wait");
     return line;
   }
   if (staleNow(a)) {
-    if (kindOf(a) === "claude") say(t("Connected · new sessions take it"));
+    if (kindOf(a) === "claude") say(t("New sessions take it"));
     else {
       const { text, title } = staleSaid(a);
       say(text, "wait");
@@ -1571,11 +1571,11 @@ function connectLine(a, kind) {
   }
   const fresh = newModels(a);
   if (fresh) {
-    const [pre, post] = t("Connected · {n} models · {new} show in new {agent} sessions", { n: a.models.shown, agent: a.name }).split("{new}");
+    const [pre, post] = t("{n} models · {new} show in new {agent} sessions", { n: a.models.shown, agent: a.name }).split("{new}");
     words.append(pre, el("b", "", t("{n} new", { n: fresh })), post || "");
     return line;
   }
-  if (runs) { say(t("Connected · switches on and off with {agents}, which it runs", runs)); return line; }
+  if (runs) { say(t("Switches on and off with {agents}, which it runs", runs)); return line; }
   const at = PICKS_IN[kindOf(a)];
   if (menuFromList(a)) {
     say(connectSaid(a), a.menuOff || a.menuConnect ? "wait" : "");
@@ -1589,8 +1589,8 @@ function connectLine(a, kind) {
       go.onclick = (e) => { e.stopPropagation(); connectNow(o, go, e); };
       line.append(go);
     }
-  } else if (kindOf(a) === "claude") say(t("Connected · switch the opus · sonnet · haiku tiers in /model"));
-  else if (NO_PICKER.has(kindOf(a).split("#")[0])) say(t("Connected · starts on the model picked here")); else if (at && a.models) say(t("Connected · {n} models in {agent}'s {cmd}", { n: a.models.shown, agent: a.name, cmd: at }));
+  } else if (kindOf(a) === "claude") say(t("Switch the opus · sonnet · haiku tiers in /model"));
+  else if (NO_PICKER.has(kindOf(a).split("#")[0])) say(t("Starts on the model picked here")); else if (at && a.models) say(t("{n} models in {agent}'s {cmd}", { n: a.models.shown, agent: a.name, cmd: at }));
   else say(connectSaid(a));
   return line;
 }
@@ -1765,7 +1765,7 @@ function switchEntry(a) {
   // agy's: the account its keyring names, in magpie's list or not (#1762)
   const ls = loginsInOrder(p.account, p), cur = held ? "" : ls.find((l) => l.active)?.user || (agyShares(a) && p.account.agyOn) || "", ag = { agent: a.name };
   const pn = mode === "panel", cx = a.id === "codex";
-  const opts = ls.filter((l) => !l.token && !l.accessOnly).map((l) => ({ v: "u:" + l.user, name: shownText(p, l.user), literalName: true, note: l.lapsed ? "Sign-in required" : accountPlan({ ...l, agent: a.id }) }));
+  const opts = ls.filter((l) => !l.token && !l.accessOnly && !l.pi).map((l) => ({ v: "u:" + l.user, name: shownText(p, l.user), literalName: true, note: l.lapsed ? "Sign-in required" : accountPlan({ ...l, agent: a.id }) }));
   const on = cx ? t("magpie only switches {agent}'s sign-in; its requests go straight to OpenAI", ag) : t("magpie serves no requests on these accounts");
   // agy's sign-in is agy's own, whichever row (agy, or the Antigravity app) it is picked from
   if (agyShares(a)) ag.agent = "agy";
@@ -1865,15 +1865,11 @@ function agentsLead(list) {
     return;
   }
   const kinds = mode === "panel" ? [] : state.agents.map(connectKind);
-  lead.hidden = !kinds.some((k) => k === "ok" || k === "empty");
+  // the switch is explained once, before any agent is on: after that each
+  // row's own switch says it (keshen754041 on X)
+  lead.hidden = !kinds.some((k) => k === "ok" || k === "empty") || state.agents.some((a) => a.wired);
   if (lead.hidden) return;
-  const first = !state.agents.some((a) => a.wired);
-  lead.classList.toggle("welcome", first);
-  if (!first) {
-    const [pre, post] = t("Switch an agent on and the models you set up in magpie show up as the {magpie} provider in its own model list; or pick its model right here.").split("{magpie}");
-    lead.append(pre, el("b", "", "magpie"), post || "");
-    return;
-  }
+  lead.classList.add("welcome");
   lead.append(el("b", "ag-lead-h", t("Let your agents use the models you set up in magpie")));
   lead.append(el("p", "", t("Switch an agent on and your models show up as the magpie provider in its own model list, to change in the agent. Or pick a model right here: the agent is connected and starts on it. Switch it off and it goes back to how it was.")));
   if (!anyMagpieModels()) {
@@ -4547,7 +4543,6 @@ async function load(again) {
   load.at = performance.now(); // when the agents were last read (show)
   renderUpdateBadge();
   cliBehindOnce();
-  if (state?.privacyNotice) import("./pnote.js");
   if (state?.configBlocked && !configBlockedAsked && $("#modal").hidden) configBlockedAsk(state.configBlocked);
   whatsNewOnce();
   recoveredOnce();
@@ -4653,11 +4648,17 @@ async function renderUpdateBadge() {
     setTimeout(renderUpdateBadge, 700);
     return;
   }
+  // asks: a click on a found version (#2296) downloaded it, and the notes
+  // come before its restart as for one downloaded already (噜噜噜~ on
+  // Discord); a restart asked already, then downloading a newer one, isn't
+  // asked again
+  let asks = false;
   if (pulling && u.state === "ready") {
+    asks = b.dataset.pulling === "ask" && !u.error;
     delete b.dataset.pulling;
     // the click's restart, armed in the app while the feed was asked or
     // the newer version downloaded, is made there: shown as waiting
-    if (!u.waiting) return restart();
+    if (!u.waiting && !asks) return restart();
     b.classList.remove("busy");
   } else if (pulling) {
     b.title = label.textContent = downloadingText(u);
@@ -4703,7 +4704,7 @@ async function renderUpdateBadge() {
     if (u.state === "ready") return u.error ? restart() : confirmUpdate(u, restart, b);
     // found (#2296) or failed: a click downloads it, and restarts once it's in
     if (u.state === "error" || u.state === "found") {
-      b.dataset.pulling = "1";
+      b.dataset.pulling = "ask";
       b.classList.add("busy");
       label.textContent = t("Downloading…");
       return api("update/install", {}).then(renderUpdateBadge, renderUpdateBadge);
@@ -4711,6 +4712,7 @@ async function renderUpdateBadge() {
     if (web && u.url) return window.open(u.url, "_blank", "noopener");
     api("update/install", {}).catch(() => {});
   };
+  if (asks) confirmUpdate(u, restart, b, true);
 }
 
 // downloadingText: the pill's percent (none for an unknown size, inaction on
@@ -4822,8 +4824,10 @@ async function openWhatsNew(b, last = "") {
 // whatsnew.js, loaded when one opens; the tray's panel restarts as before.
 const notesJS = () => import("./whatsnew.js");
 const showWhatsNew = (...a) => notesJS().then(() => window.wnShow(...a));
-async function confirmUpdate(u, go, b) {
-  if (mode === "panel" || !$("#modal").hidden) return go();
+// held: clicked before a download; a dialog opened since holds the ask
+// (whatsnew.js), not the restart under it
+async function confirmUpdate(u, go, b, held) {
+  if (mode === "panel" || !held && !$("#modal").hidden) return go();
   b?.classList.add("busy");
   try { await notesJS(); } catch { b?.classList.remove("busy"); return go(); }
   return window.wnConfirm(u, go, b);
@@ -13695,7 +13699,7 @@ function renderAccounts(a, p) {
     line.append(dot, accountNameButton(p, l.user), planChip(accountPlan({ ...l, agent: a.agent, builtin: a.builtin })));
     if (p && on && several) line.append(keyWeight(p, { name: l.user }, wOf(l), weights, "provider/accountweight", { id: p.id, account: l.user }));
     // its own models (#474), when there is another account to send the rest to
-    const [amPill, amBox] = ls.length > 1 || accountModelsOf(p, l.user).length ? accountModels(p, l.user, false, shownText(p, l.user)) : [];
+    const [amPill, amBox] = ls.length > 1 || accountModelsOf(p, l.user).length || accountAddedOf(p, l.user).length ? accountModels(p, l.user, false, shownText(p, l.user)) : [];
     // what is set shows on it; the rest waits under ⋯ on a line below
     const tools = el("div", "acc-tools");
     const pill = (x) => (x.classList.contains("set") ? line : tools).append(x);
@@ -13717,12 +13721,11 @@ function renderAccounts(a, p) {
       const c = creditsRow({ provider: "codex", user: l.user, windows: quota?.[l.user]?.windows }, "acc-credits");
       if (c) tools.append(c);
     }
-    if (a.agent === "codex" && !sub?.plugin && !l.active && (l.accessOnly || !l.lapsed)) {
-      const [ao, cb] = tick(t("Access token only"), !!l.accessOnly);
-      ao.classList.add("acc-access-only");
-      ao.title = t("magpie never renews this sign-in, so another computer signed in to it stays signed in. Once its access token expires, import it again.");
-      cb.onchange = () => accountAction("login/" + (cb.checked ? "access-only" : "renewed"), { agent: a.agent, user: l.user });
-      (l.accessOnly ? line : tools).append(ao);
+    // Access token only and Use in Pi (codexticks.js), on the line once ticked
+    if (a.agent === "codex" && !sub?.plugin && !l.active && (l.accessOnly || l.pi || !l.lapsed)) {
+      const at = el("span");
+      at.hidden = 1, (l.accessOnly || l.pi ? line : tools).append(at);
+      modDraw("codexTicks", () => import("./codexticks.js"), () => codexTicks(a, l, at));
     }
     const held = capHeldOf(quota?.[l.user], capFor);
     if (held) line.append(capHeldNote(held, held.cap, several, direct, !p?.capStop && p?.fallback?.length));
@@ -13794,6 +13797,9 @@ function renderAccounts(a, p) {
         const only = el("span", "using", t("magpie only"));
         only.title = t("Kept access token only: requests through magpie use it until it expires; Codex itself isn't signed in to it, as Codex would renew it");
         line.append(forget, only);
+      } else if (l.pi) {
+        // pi is signed in to it: Codex isn't, so there is nothing to make first
+        line.append(forget);
       } else {
         // off or on, it puts the account first (putFirst), so it says so;
         // its tick only turns it on beside the first
@@ -14832,6 +14838,17 @@ async function setQuotaLeft(on) {
   }
 }
 
+// noResetText: what a window that runs in cycles (period) but has no
+// reset time says in the reset's place (DD on Discord: a Claude five hours
+// not started and one whose reset wasn't read said the same nothing).
+// With nothing used it hasn't started; with some, its reset isn't known.
+// "" for a window with a reset, no cycle, or no share (one not read since
+// its reset says so in quotaText).
+function noResetText(w) {
+  if (w.resetsAt || !(w.period > 0) || w.unlimited || quotaNoShare(w)) return "";
+  return w.used > 0 ? t("Reset time not known") : t("Not started");
+}
+
 // resetClock: "14:30", "tomorrow 09:00", "Thu 14:30", else "Oct 12 08:05" (#181).
 function resetClock(at, now = new Date()) {
   const time = dateFmt({ hour: "2-digit", minute: "2-digit", ...hourClock() }).format(at);
@@ -14906,6 +14923,8 @@ async function accountAction(path, body, okMsg, confirmed = false, say = (m) => 
 // acctModels is the row being picked: { id, ref, chosen }.
 let acctModels = null;
 function accountModelsOf(p, ref) { return p.accountModels?.[String(ref).toLowerCase()] || []; }
+// the model ids the account or key was given beyond the list (acctmodels.js)
+function accountAddedOf(p, ref) { return p.accountAdded?.[String(ref).toLowerCase()] || []; }
 // accountModelsDraft: the open picker's unsaved picks as accountmodels takes
 // them; null when none, false when every model is unpicked.
 function accountModelsDraft(p) {
@@ -15061,7 +15080,7 @@ function renderKeyAccounts(p) {
       row.append(n);
     }
     // its own models (#474), when there is another key to send the rest to
-    const [amPill, amBox] = p.keyList.length > 1 || accountModelsOf(p, k.id).length ? accountModels(p, k.id, true, keyShown(k)) : [];
+    const [amPill, amBox] = p.keyList.length > 1 || accountModelsOf(p, k.id).length || accountAddedOf(p, k.id).length ? accountModels(p, k.id, true, keyShown(k)) : [];
     if (amPill) row.append(amPill);
     // how many requests it has out at once, and waiting (#892)
     row.append(laneLimitPill(p, k.id, p.id + "#" + k.id, keyShown(k)));
@@ -17852,7 +17871,7 @@ function panelFirstOf(qs) {
   const p = panelAccts?.providers?.find((x) => x.id === qs[0].provider && x.account?.logins?.length > 1);
   if (!p) return null;
   const a = p.account, kept = keptLogin(p), user = firstLogin(a, p);
-  const can = loginsInOrder(a, p).filter((l) => !l.token && !l.accessOnly && !l.lapsed && (!kept || (!l.paused && (l.active || l.on))));
+  const can = loginsInOrder(a, p).filter((l) => !l.token && !l.accessOnly && !l.pi && !l.lapsed && (!kept || (!l.paused && (l.active || l.on))));
   return can.length > 1 && can.some((l) => l.user !== user) ? { p, a, user, can } : null;
 }
 function panelFirstMenu(qs, f) {
@@ -18023,7 +18042,7 @@ function panelQuotaCard(q, first = false) {
     const two = ringParts(w), rn = el("span", "pq-rn" + (two ? " pq-rn2" : ""), two ? void 0 : ringName(w));
     two?.forEach((x) => rn.append(el("span", "", x)));
     r.append(dial, rn);
-    r.title = winName(w) + " · " + quotaText(w) + (w.resetsAt ? "\n" + resetTip(at) + (at > Date.now() ? " · " + untilText(at) : "") : "")
+    r.title = winName(w) + " · " + quotaText(w) + (w.resetsAt ? "\n" + resetTip(at) + (at > Date.now() ? " · " + untilText(at) : "") : noResetText(w) && "\n" + noResetText(w))
       + (elapsedTip(w) && "\n" + elapsedTip(w))
       + (w.tiers ? "\n\n" + tiersText(w) + "\n" : "")
       + (w.members ? "\n\n" + poolTip(w) + "\n" : "")
@@ -18949,6 +18968,7 @@ function quotaWindows(sub) {
       quota.append(r);
       quota.title = sub.history ? t("Last reading {when}", { when: quotaCycleDate(w.recordedAt) }) : resetTip(at);
     }
+    else if (!sub.history && noResetText(w)) quota.append(r = el("div", "quota-reset", noResetText(w)));
     // how far it is from an even pace through the window, as a number
     // (fflake33 on Discord), on the reset's line
     const pace = !sub.history && r && !cardHide.includes("pace") ? paceLine(w) : null;
