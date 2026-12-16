@@ -318,7 +318,6 @@ var notYet = map[string]string{
 	"POST /api/agents/telemetry/{id}":            A,  // api.go
 	"POST /api/cli":                              A,  // api.go
 	"POST /api/cli-behind/quiet":                 W,  // api.go
-	"POST /api/settings/privacy-notice":          W,  // privacynotice.go: the window's one-time card; its switches are `magpie settings set noStats|noUsageStats`
 	"POST /api/gateway/held/reveal":              W,  // api.go
 	"POST /api/profile/{action}":                 A,  // api.go
 	"POST /api/proxy/check":                      S2, // api.go
@@ -343,6 +342,7 @@ var notYet = map[string]string{
 	"GET /api/settings/claude-options/{id}":      S2, // prompt cache and commit trailer for a selected Claude Code instance
 	"POST /api/settings/claude-cache":            S2, // tune.go
 	"POST /api/settings/claude-attribution":      S2, // tune.go
+	"POST /api/settings/claude-warm-at":          S2, // api.go
 	"POST /api/settings/codex-agents-v1":         S2, // api.go
 	"POST /api/settings/codex-async-compact":     S2, // api.go
 	"POST /api/settings/codex-service-tier":      S2, // api.go

@@ -412,10 +412,6 @@ type stateJSON struct {
 	// follow updates (#531's lesson). "" when it's the link or absent, or
 	// the advice was dismissed for this version.
 	CLIBehind string `json:"cliBehind,omitempty"`
-	// PrivacyNotice: the window shows, once, what magpie sends and the
-	// switches over it (privacynotice.go); false once dismissed, and where
-	// nothing is sent
-	PrivacyNotice bool `json:"privacyNotice,omitempty"`
 	// ConfigBlocked is the folder this user can't write that keeps magpie
 	// from saving its files (a ~/.config sudo left root's), which the
 	// window offers to make theirs again; "" when magpie can save
@@ -2165,7 +2161,6 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	updateRoutes(mux, w)
 	whatsNewRoutes(mux)
 	cliBehindRoutes(mux)
-	privacyNoticeRoutes(mux)
 	configRepairRoutes(mux, !isWeb(w))
 	gatewayFixRoutes(mux)
 	gatewayPauseRoutes(mux)
@@ -3146,6 +3141,19 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		writeJSON(rw, map[string]any{"results": rs})
+	})
+	// a Claude account's own daily warm-up time, the same (DD on Discord)
+	mux.HandleFunc("POST /api/settings/claude-warm-at", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ User, At, Zone string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetClaudeWarmAt(in.User, in.At, in.Zone); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
 	})
 	// whether a Codex account spends one of its resets by itself once its
 	// week is used up, the Usage card's toggle, set on its own
@@ -4484,7 +4492,6 @@ func state() stateJSON {
 	s.KeptToAgent = keptModels()
 	s.Fetching = provider.PluginListsComing()
 	s.CLIBehind = cliBehind()
-	s.PrivacyNotice = privacyNotice(s.Settings)
 	s.ConfigBlocked = configBlocked()
 	s.Gateway = gateway.URL()
 	if served.Load() == nil {
