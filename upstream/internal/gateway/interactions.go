@@ -96,6 +96,12 @@ func (s *Server) interactions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Gemini, http.StatusBadRequest, "invalid request: model is required")
 		return
 	}
+	// a Gemini Transcribe model goes to Google's own Interactions as
+	// sent: as a chat its transcription_config was lost (#10730)
+	if geminiTranscribeAsked(model) {
+		s.serveGeminiTranscribe(w, r, model, body, true, req.Stream != nil && *req.Stream)
+		return
+	}
 	gbody, err := ixGeminiBody(req)
 	if err != nil {
 		writeError(w, provider.Gemini, http.StatusBadRequest, "invalid request: "+err.Error())
@@ -107,6 +113,9 @@ func (s *Server) interactions(w http.ResponseWriter, r *http.Request) {
 		method = "streamGenerateContent"
 	}
 	in := withPath(r, "/v1beta/models/"+model+":"+method)
+	// a Copilot model that lists /interactions is asked there
+	// (copilot_interactions.go)
+	in = in.WithContext(withIxAsked(in.Context()))
 	in.SetPathValue("call", model+":"+method)
 	in.Body, in.ContentLength = io.NopCloser(bytes.NewReader(gbody)), int64(len(gbody))
 	in.Header.Set("Content-Type", "application/json")
