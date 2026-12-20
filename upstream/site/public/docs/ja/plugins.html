@@ -330,7 +330,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <tr><td><code>magpie.name</code></td><td>「インストール済み」の行に表示されるプラグインの名前。ページがタイトルを持たないときはサイドバーのタブ名にもなります。コミュニティのリストに載っていないプラグインだけに効きます（リストの名前が優先）。npm のパッケージ名は ASCII に限られるので、「华为云 HUAWEI」のような名前はここに書きます。1 行、最大 80 バイト。それ以外は無視されます。パッケージ自身の言葉として扱われ、レビュー済みとは表示されず、名前でプラグインを探すのにも使われません。<code>magpie-plugin</code> タグの付いたリポジトリでは、「発見 → 非公式 · GitHub」のカードでもリポジトリ名の代わりに表示されます。</td></tr>
       <tr><td><code>magpie.summary</code></td><td>「発見 → 非公式 · GitHub」のカードの説明文。言語ごとに <code>{ "en": "…", "zh": "…" }</code> と書きます。ウィンドウの言語で表示され（繁体字中国語は <code>zh</code>）、なければ英語、それもなければ GitHub の説明です。1 言語 1 行、最大 300 バイト。それ以外は無視されます。名前や説明がパッケージ自身のものであるカードには「パッケージ自身の言葉」と表示されます。誰も審査していません。</td></tr>
       <tr><td><code>magpie.maxConcurrency</code></td><td>各アカウントが同時に受けるリクエスト数。1 から 1000 の整数。ユーザーがプロバイダに設定した上限が優先されます。</td></tr>
-      <tr id="privacy-models"><td><code>magpie.privacyModels</code></td><td>ローカルのマスクモデル。設定 › プライバシーとセキュリティで AstrLink Guard や Privacy Filter と並んで選べます：<code>{ "command": "bin/detect", "args": ["--quiet"] }</code>。<code>command</code> は PATH 上のプログラム、絶対パス、またはパッケージ内のファイル（スラッシュを含むパス）。stdin と stdout で pf-serve のプロトコルを話し、プラグインのフォルダーから <code>args</code> と選んだモデルのパスを付けて起動されます。モデルはユーザーがプラグインのオプションに並べます：<code>{ "models": [{ "id": "v1", "name": "My detector", "path": "/abs/model", "revision": "r2", "minScore": 0.8 }] }</code>（id は a–z、0–9、<code>-</code>、<code>_</code>。パスは絶対パス。<code>revision</code> と <code>minScore</code> は省略可で、<code>minScore</code> は 0.5 以上 1 未満）。名前や minScore の変更はすぐ反映されます。パス、revision、起動するプログラムやバージョンを変えたり、モデルのファイルが変わったりすると、プログラムを止めて起動し直し、前のモデルが見つけたものは引き継ぎません。これだけのプラグインはプラグインホストを起動しません。</td></tr>
+      <tr id="privacy-models"><td><code>magpie.privacyModels</code></td><td>ローカルのマスクモデル。設定 › プライバシーと安全で AstrLink Guard や Privacy Filter と並んで選べます：<code>{ "command": "bin/detect", "args": ["--quiet"] }</code>。<code>command</code> は PATH 上のプログラム、絶対パス、またはパッケージ内のファイル（スラッシュを含むパス）。stdin と stdout で pf-serve のプロトコルを話し、プラグインのフォルダーから <code>args</code> と選んだモデルのパスを付けて起動されます。モデルはユーザーがプラグインのオプションに並べます：<code>{ "models": [{ "id": "v1", "name": "My detector", "path": "/abs/model", "revision": "r2", "minScore": 0.8 }] }</code>（id は a–z、0–9、<code>-</code>、<code>_</code>。パスは絶対パス。<code>revision</code> と <code>minScore</code> は省略可で、<code>minScore</code> は 0.5 以上 1 未満）。名前や minScore の変更はすぐ反映されます。パス、revision、起動するプログラムやバージョンを変えたり、モデルのファイルが変わったりすると、プログラムを止めて起動し直し、前のモデルが見つけたものは引き継ぎません。これだけのプラグインはプラグインホストを起動しません。</td></tr>
     </table></div>
     <p>同じフィールドは <code>auth</code> フックにも設定でき（<code>auth.icon</code>、<code>auth.maxConcurrency</code>）、そちらが <code>package.json</code> より優先されます。複数のプロバイダにサインインするプラグインは、プロバイダごとに <code>auth.icon</code> を設定し、<code>magpie.icon</code> をプラグイン自身のものにできます。</p>
 
@@ -451,7 +451,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <p>失敗の原因がサインインなら、<code>signIn: "expired"</code> を付けたエラーを投げてください。するとアカウントは再サインインが必要と記録されます（<a href="#signin-state">サインイン状態</a>を参照）。</p>
 
     <h2 id="signin"><a class="anchor" href="#signin">サインイン</a></h2>
-    <p><code>auth</code> フックは <code>{ provider, methods, loader, usage?, refresh?, refreshLead?, checkin?, action?, icon?, maxConcurrency? }</code> です。各メソッドはユーザーが選べるサインイン方法です。アプリではメソッドがボタンになり、ターミナルでは <code>magpie plugin login &lt;id&gt; [&lt;method&gt;]</code> がどれを使うか尋ねます。</p>
+    <p><code>auth</code> フックは <code>{ provider, methods, loader, usage?, refresh?, refreshLead?, checkin?, action?, icon?, keysUrl?, maxConcurrency? }</code> です。各メソッドはユーザーが選べるサインイン方法です。アプリではメソッドがボタンになり、ターミナルでは <code>magpie plugin login &lt;id&gt; [&lt;method&gt;]</code> がどれを使うか尋ねます。</p>
     <h3>API キー</h3>
     <div class="code">
       <span class="lang">api メソッド</span>
@@ -460,6 +460,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <ul>
       <li><code>label</code> はキー入力欄の見出しです。「API key」とだけ書いたラベルは「Acme API key」と表示されます。</li>
       <li><code>placeholder</code> は magpie 独自のフィールドで、入力欄の中のヒントです。</li>
+      <li><code>auth.keysUrl</code>（magpie 独自のフィールド。<code>config</code> フックのプロバイダの <code>keysUrl</code> でも可）は、ベンダーの API キーを作成するページの http または https URL です。キーの入力欄の横に「キーを取得 ↗」として表示されます。開く前に magpie が確認し、URL の実際の行き先のホストと URL 全体をユーザーに示します。ユーザー名を含む URL（<code>https://vendor.com@elsewhere.net</code>）やその他のスキームは表示されません。</li>
       <li><code>authorize</code> 関数がなければ、キーはそのまま <code>{type: "api", key, metadata?}</code> として保存されます。<code>prompts</code> への回答は <code>metadata</code> に入ります。</li>
       <li><code>authorize(inputs)</code> があれば、プラグイン自身がキーを検証または交換します。戻り値は <code>{type: "success", key, metadata?}</code> または <code>{type: "failed", error?}</code> です。</li>
     </ul>
