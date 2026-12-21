@@ -58,6 +58,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/sessions"
 )
 
 const dshMark = "# magpie"
@@ -108,8 +109,12 @@ func dshIn(at place) *Agent { return dshAt(at) }
 // dshAt is DeepSeek Harness with its home at at.home, reaching the gateway
 // as at does. A distro's DSH_HOME can't be read, so there it is ~/.dsh.
 func dshAt(at place) *Agent {
-	dir := at.getenv("DSH_HOME")
-	if dir == "" {
+	var dir string
+	if at.spell == nil && !at.gen {
+		dir = sessions.DshDirIn(runtime.GOOS, at.home, sessions.PIDesktopAppData(runtime.GOOS, at.home), at.getenv)
+	} else if d := at.getenv("DSH_HOME"); d != "" {
+		dir = d
+	} else {
 		dir = at.join(".dsh")
 	}
 	if at.gen {
@@ -385,10 +390,19 @@ func DshAppHome(dir string) bool { return genBase(dshListFor(dir)) != "dsh" }
 
 // dshProfiles are the profiles' patch lists (dsh 0.1.5 on), web's first.
 func dshProfiles(dir string) []string {
-	files, _ := filepath.Glob(filepath.Join(dir, "profiles", "*", "cordis.patch.yml"))
+	profilesDir := filepath.Join(dir, "profiles")
+	entries, err := os.ReadDir(profilesDir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
 	var web, rest []string
-	for _, f := range files {
-		if filepath.Base(filepath.Dir(f)) == "web" {
+	for _, e := range entries {
+		name := e.Name()
+		f := filepath.Join(profilesDir, name, "cordis.patch.yml")
+		if _, err := os.Stat(f); err != nil {
+			continue
+		}
+		if name == "web" {
 			web = append(web, f)
 		} else {
 			rest = append(rest, f)
@@ -4007,7 +4021,21 @@ func dshModelsSum(models []catalog.Model) uint64 {
 // is not what magpie would write now, in each dsh home, and says what could
 // not be written.
 func dshWiredOnce() string {
-	return dshRoundsOnce(dshHomesRounds())
+	rounds := [3]dshRounds{
+		{},
+		{home: dshDesktopDataDir, list: dshDesktopID},
+		{home: dsbotDataDir, list: dsbotID},
+	}
+	var trouble []string
+	for i := range rounds {
+		if t := rounds[i].once(); t != "" {
+			trouble = append(trouble, t)
+		}
+	}
+	if len(trouble) == 0 {
+		return ""
+	}
+	return strings.Join(trouble, "; ")
 }
 
 // once is dshWiredOnce, done only when something the round reads changed
@@ -4161,16 +4189,10 @@ func dshWriteError(err error) string {
 	return err.Error()
 }
 
-// dshHome is where dsh keeps its profiles: $DSH_HOME, or ~/.dsh.
+// dshHome is where dsh keeps its profiles: $DSH_HOME, DSH NEXT / DSH Desktop's
+// chosen data directory, $DSH_DESKTOP_NEXT_HOME, or ~/.dsh (#10954).
 func dshHome() string {
-	if dir := appdir.Getenv("DSH_HOME"); dir != "" {
-		return dir
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".dsh")
+	return sessions.DshDir()
 }
 
 // dshMove moves a profile magpie wired by taking over dsh's DeepSeek row

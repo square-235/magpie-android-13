@@ -51,6 +51,8 @@ Quota aggregation in [`quotas.go`](../../internal/provider/quotas.go) suppresses
 
 `pluginsState` (`internal/gui/plugins.go`) marks provider-only plugins (`pluginIdleOf`) with `idle` (`reason`: `"unsigned"` or `"unused"`, `days`, optional `lastUsed`) when none of their providers have received a non-rejected gateway call (`usage.ProviderLastUsed`, cached per log snapshot version, and walked on from the log's full blocks walked before, so the page's 15 s poll after a new call walks only the last block) in the last 30 days (`pluginIdleAfter`) and, when never called, the plugin was installed (`Entry.AddedAt`, else `plugin.InstalledAt`) at least 30 days ago. Non-provider plugins (middleware, gateway, agent, page, panel, action, privacy, MCP tools), errored plugins, and plugins whose providers are unknown are never flagged, and none is while the usage log is there but can't be read whole (`ProviderLastUsed`'s false): an unread log is unknown, never "no calls" (`TestProviderLastUsedUnreadLogIsUnknown`). In the checklist, a built-in moved onto a plugin says what switching it off or removing it does, in the row's own words (its accounts are kept). `POST /api/plugins/batch-off` and `POST /api/plugins/batch-remove` accept `{specs}` to disable or remove selected plugins in one action; the Plugins › Installed tab (`pmIdle` in `plugininstalled.js`, gandli on X) shows a banner with a per-plugin checklist confirmation above the list.
 
+The Installed list holds the plugins switched on, and those switched off fold below them under *Turned off* and how many, as the Providers page's do (swang20201 on X; `pmOffHead` in `plugininstalled.js`): folded at first, kept open or folded in this browser (`magpie.offPluginsOpen`), and opened or folded in place, so nothing above the head moves. A plugin switched on or off moves between the two at once. When every plugin shown is off (all of them, or a kind picked whose plugins all are), they are the list itself, with no fold over nothing. The head's word has a key of its own, `plugins: Turned off`, since Providers' *Turned off* says providers in Chinese (已关闭的供应商). `plugin-off-fold.test.cjs`.
+
 ## Usage a plugin collects late
 
 A plugin that learns a step's usage only after the step has ended reports it with a later step, in `usage.magpie_deferred` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `cache_write_tokens` on Chat; `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, and `cache_creation` with `ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens` when 1-hour cache writes occurred, on Anthropic) beside that step's own usage fields. The Cursor plugin does this when a tool step's usage event shows seconds after the step ([#1053](https://github.com/yetone/magpie/issues/1053)) or when one Run spans several model calls, and `agy-cli` does it when one reply spans two native generations.
@@ -487,6 +489,10 @@ which hands it to the week's pick in
 [`pluginweek.js`](../../internal/gui/assets/pluginweek.js);
 `plugin-own-words.test.cjs`, #10175).
 
+## A tagged plugin in a folder
+
+A repository whose plugin isn't at its root (an extension beside a larger project) names the folder in a root `magpie-plugin.json`, `{"path": "extensions/magpie"}` (`PluginFile`, `pluginDir` in [`github.go`](../../internal/plugin/github.go); [magpie-community/plugins#2727](https://github.com/magpie-community/plugins/issues/2727): dora-dotcom, vshulcz, yufeng201). `readTagged` reads it before anything else: a 404 reads the root as before, any other failed read is unknown, and a file that doesn't parse or names a path outside the repository (a leading `/`, `..`, a character outside `[A-Za-z0-9._@+-/]`, over 200 bytes) makes the repository no plugin, known. The path may name the folder's `package.json`, and `.` is the root. The folder's `package.json` and entry file are then read in place of the root's, the card's link goes to `<repo>/tree/<branch>/<folder>` and `Tagged.Dir` says the folder. A folder plugin is kept only when npm has it from that repository, since Bun installs a whole repository from GitHub, never a folder of it. The community repo's `tagged.mjs` reads the same file (`dirOf` in `scripts/tagged-kind.mjs`) and keeps the folder's README before the root's. Tests: `TestTaggedPluginInAFolder`, `TestPluginDir`; in the plugins repo `tagged-kind.test.mjs` and `tagged-search.test.mjs`.
+
 ## A GitHub listing's licence
 
 The Discover list is not read from GitHub by each desktop: the community repo's `tagged` workflow (`scripts/tagged.mjs` there, the same reading as `readTagged`) builds `tagged.json` on its `dist` branch every half hour, usemagpie.ai passes it on at `/api/plugins/tagged` (`taggedPlugins` in `site/worker.js`), and `askCatalog` ([`catalog.go`](../../internal/plugin/catalog.go)) asks usemagpie.ai, then the dist branch (jsDelivr with the 「国内镜像」 switch), and only then GitHub's own search. `parseCatalog` keeps just entries whose spec is `github:<repo>` or the package named from it, drops a file older than 48 hours, and never trusts an address the file makes up. Stars, owner avatars and https icons are as the build read them, up to an hour old; a tagged repository shows within the hour, not ten minutes. `MAGPIE_PLUGIN_CATALOG` puts an address first, `off` keeps to GitHub. The same workflow keeps each listed plugin's README at `readmes/<key>.md` on `dist` (`<key>` is the npm name or `github/owner/repo`, `readmeKey`), usemagpie.ai passes it on at `/api/plugins/readme` (`pluginReadme`), and `ReadmeIn` asks it (`cachedReadme` in [`readme_cache.go`](../../internal/plugin/readme_cache.go), 5 seconds an address) before npm or GitHub, since npm's human check answers a page that isn't the package's; an installed plugin's own folder still comes first, and only the plain README.md is kept, so a reader's language README is read from npm or GitHub only when the copy is missing. Tests: `TestTaggedReposFromTheBuiltList`, `TestReadmeFromTheKeptCopyBeforeNPM`, `site/worker.test.mjs`.
@@ -746,6 +752,24 @@ Tests: `TestPluginAccountPlanFromAuthMetadataAndModelsBackfill`,
 `TestPluginAuthMetadataPlanSyncsWithoutClobberingUsage`,
 `tests/signin-loading-and-plan.test.cjs`.
 
+### Independent OAuth codes
+
+A plugin's OAuth method can set `parallel: true` when each authorization
+has its own state and returns its credentials from a `method: "code"`
+callback. Several such logins can wait for codes for the same provider.
+Each `POST /api/plugin-signin` returns its own ID for status, callback and
+cancel. Each keeps the proxy picked at the start. If either method shares
+state, uses automatic callbacks or belongs to an `auth.single` provider,
+starting another login still replaces the previous one.
+
+[`StartPluginSignInWith`](../../internal/provider/pluginsignin.go) keeps
+independent results for ten minutes after completion. Canceling or timing
+out before code submission releases the matching authorization and calls
+its optional `cancel()` hook. A callback in progress gets an abort signal.
+[`host.js`](../../internal/plugin/host.js) allocates the account key and
+checks for an existing account under the auth file lock when saving, so
+two first logins can finish in either order. See `TestParallelPluginSignIns`.
+
 ### Accounts from a file
 
 A plugin may declare magpie-only `auth.import(texts, { signal })`, which
@@ -757,9 +781,15 @@ host lists such a provider as `importable` with those words (`importOf` in
 `host.js`, `plugin.Provider.Importable`), and its `importFiles` op checks
 nothing itself: it keeps each success as a sign-in is (`save`, then
 `settle`, so an account already signed in is updated, not added twice),
-under the provider's proxy, cancellable like a sign-in, at most 100 a call.
+cancellable like a sign-in, at most 100 a call.
 `POST /api/signin/import` sends a plugin subscription's files there
-(`provider.ImportPluginFiles`), and the GUI's "Import accounts from a
+through the provider's proxy by default. Its optional `proxy` applies to
+verification of the whole batch, including programs the plugin starts.
+Use `@id` for a saved proxy, a proxy URL, `direct` for no proxy or an empty
+string for the global setting. The choice is never saved to the provider or
+account. A plugin import rejects `target`.
+See [`ImportPluginFilesWithProxy`](../../internal/provider/pluginsignin.go)
+and `TestPluginFileImportProxy`. The GUI's "Import accounts from a
 file…" shows for every importable plugin subscription, moved built-ins
 included (`pluginSubs`, `subOf`, `importSay` in app.js). The vendor check
 (refresh, account lookup) is the plugin's, as its sign-in is. Tests:

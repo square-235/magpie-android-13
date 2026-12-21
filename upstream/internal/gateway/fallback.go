@@ -2521,10 +2521,27 @@ func imageLimitRefused(status int, body []byte) bool {
 	return imageSizeLimitRefused(status, body) || imageCountLimitRefused(status, body)
 }
 
+// scopeRefused says a key was refused for this request's endpoint only:
+// OpenAI's restricted key answers 401 "You have insufficient permissions
+// for this operation. Missing scopes: api.model.images.request" where it
+// lacks that endpoint's scope, and serves the endpoints it has. Rested
+// for it, every request on the key sat out, up to a day after a few
+// (longestKeyAuth), and anyone with a gateway key could set the owner's
+// key aside so by asking an endpoint it can't serve, again and again.
+func scopeRefused(status int, body []byte) bool {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return false
+	}
+	return scopeWords.MatchString(provider.VendorWords(body))
+}
+
+var scopeWords = lazyre.New(`(?i)\bmissing scopes?\s*:`)
+
 // promptRefused says a vendor answered with that refusal: the agent's
-// prompt, not the account, is at fault.
+// prompt, not the account, is at fault. The prompt a relay echoes in its
+// error is no such answer (provider.Unechoed, #10873).
 func promptRefused(status int, body []byte) bool {
-	return status >= 400 && refusedWords.Match(body)
+	return status >= 400 && refusedWords.Match(provider.Unechoed(body))
 }
 
 // shapeWords are how a vendor says it can't read the request's shape — an
@@ -2602,7 +2619,7 @@ var unsaidWords = lazyre.New(`(?i)(^|"|\\"|: )invalid request error trace_id: [0
 func shapeRefused(status int, body []byte) bool {
 	// the words are matched decoded, too (#1669)
 	body = wordsOf(body)
-	return (status == 400 || status == 422) && (shapeWords.Match(body) || unsaidWords.Match(body) || customToolRefusal.Match(body) || zhipuImageRefusal.Match(body) || wrongEndpoint(status, body) || upstreamFailedWords.Match(body) || reasoningBackRefused(body) || signatureRefused.Match(body)) &&
+	return (status == 400 || status == 422) && (shapeWords.Match(body) || unsaidWords.Match(body) || customToolRefusal.Match(body) || zhipuImageRefusal.Match(body) || wrongEndpoint(status, body) || upstreamFailedWords.Match(body) || reasoningBackRefused(body) || signatureRefused.Match(body) || provider.StreamRequired(body)) &&
 		!quotaWords.Match(body) && !creditWords.Match(body) && !unservedWords.Match(body) && !refusedWords.Match(body)
 }
 
@@ -2771,13 +2788,15 @@ func elsewhere(left []candidate, c candidate) []candidate {
 // of a Claude account or organization (claudeAccountOff): the same. Nor
 // GitHub's turning a Copilot account away under its terms
 // (provider.CopilotToSHint): it refuses the account's GitHub token before
-// the request is sent, so nothing of the request was read.
+// the request is sent, so nothing of the request was read. Nor OpenAI's
+// ruling that a ChatGPT API account isn't eligible to share its plan
+// (siwcNotEligible): the account's, not the request's.
 func riskRefused(c candidate, status int, header http.Header, body []byte) bool {
 	if failureOf(c, status, body) != failRestricted || remoteModelRest(c, failRestricted, header) {
 		return false
 	}
 	status = carriedStatus(status, body)
-	return !googleSuspended(c.p, status, body) && !claudeAccountOff(c.p, status, body) && !bodyHas(wordsOf(body), provider.CopilotToSHint)
+	return !googleSuspended(c.p, status, body) && !claudeAccountOff(c.p, status, body) && !bodyHas(wordsOf(body), provider.CopilotToSHint) && !siwcNotEligible(c.p, status, body)
 }
 
 // elsewhereWeighed is elsewhere on a list of candidates beside their
@@ -2806,7 +2825,7 @@ func elsewhereWeighed(left []candidate, w []Weighed, c candidate) ([]candidate, 
 // that failed this way: the vendor was busy, out of quota or failing, or
 // this key or provider can't serve it — not the request itself at fault.
 func retryable(status int, body []byte) bool {
-	if bodyArrivalTimeout(status, body) {
+	if bodyArrivalTimeout(status, body) || sessionIDRequired(status, body) {
 		return true
 	}
 	raw := body
@@ -2874,7 +2893,11 @@ func retryable(status int, body []byte) bool {
 			upstreamFailedWords.Match(body) ||
 			// a model's demand for an earlier turn's reasoning (EDwinpzy):
 			// another member's model may not make it
-			reasoningBackRefused(body)
+			reasoningBackRefused(body) ||
+			// a stream-only member refusing a non-streaming request when it
+			// could not be upgraded in place (e.g. StreamOff / PassesErrors /
+			// sealed, #10957): another member in the group may serve it whole
+			provider.StreamRequired(body)
 	}
 	return false
 }
@@ -3252,6 +3275,21 @@ func bodyArrivalTimeout(status int, body []byte) bool {
 	}
 	return json.Unmarshal(body, &e) == nil && e.Error.Code == "invalid_request" &&
 		e.Error.Message == "The request body did not arrive in time."
+}
+
+// sessionIDRequired is Command Code's 400 when a request reaches its
+// Provider API without a session id header (#10934): another provider in
+// the group may answer, while retrying the same one cannot fix it and
+// neither the key nor the account is at fault.
+func sessionIDRequired(status int, body []byte) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	code := strings.TrimSpace(topGet(body, "error.code").String())
+	if strings.EqualFold(code, "session_id_required") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(topGet(body, "error.type").String()), "session_id_required")
 }
 
 // passing says whether a failure is one that may be gone a moment later,
@@ -3718,6 +3756,9 @@ type holdWriter struct {
 	// the agent's shape, was WorkBuddy's 400 11133 (wbModelState): the
 	// told body no longer has the code (writeVendorErrorFrom)
 	modelState bool
+	// sessionRequired says the vendor's own 400 body, before magpie told it
+	// in the agent's shape, was session_id_required (#10934)
+	sessionRequired bool
 	// echoFrom is the body errBody last read, echoCut it unechoed
 	echoFrom, echoCut []byte
 	// arrivalError keeps an upload timeout's original code and message for
@@ -3770,6 +3811,9 @@ type holdWriter struct {
 	// upstreamKeys are the headers of the vendor's reply heardUpstream put
 	// in header (#4145)
 	upstreamKeys []string
+	// there: what a Remote magpie's reply said of its own routing
+	// (setThere), for the try's Try.Remote; under mu
+	there RemoteRoute
 	// tierStamp, on a try for another magpie, says on the reply's header
 	// the tier the request went out at (stampTier), once it has a status
 	tierStamp func(http.Header)
@@ -4752,7 +4796,7 @@ func (h *holdWriter) code() int {
 }
 
 // errBody is what the vendor said of the failure, as the classifiers read
-// it: without the request a relay echoes in it (unechoed), worked out once
+// it: without the request a relay echoes in it (provider.Unechoed), worked out once
 // for each body held, and only for a failed reply, so a passing one is
 // never scanned.
 func (h *holdWriter) errBody() []byte {
@@ -4763,7 +4807,7 @@ func (h *holdWriter) errBody() []byte {
 	if len(h.echoFrom) == len(raw) && &h.echoFrom[0] == &raw[0] {
 		return h.echoCut
 	}
-	h.echoFrom, h.echoCut = raw, unechoed(raw)
+	h.echoFrom, h.echoCut = raw, provider.Unechoed(raw)
 	return h.echoCut
 }
 
@@ -4865,7 +4909,7 @@ func (h *holdWriter) failed() bool {
 	if h.refused {
 		return true
 	}
-	return h.code() >= 400 && (retryableOn(h.p, h.code(), h.errBody()) || h.modelState || wbModelState(h.p, h.code(), h.errBody()) || h.listedOnly())
+	return h.code() >= 400 && (retryableOn(h.p, h.code(), h.errBody()) || h.modelState || wbModelState(h.p, h.code(), h.errBody()) || h.sessionRequired || h.listedOnly())
 }
 
 // listedOnly says a held error is asked again only at the user's word:
@@ -5962,8 +6006,10 @@ var magpieRefusedLine = lazyre.New(`(?:^|\n)magpie: [^\n]* refused this request 
 // the request: Azure's content_filter, OpenAI's content_policy_violation,
 // bio_policy and invalid_prompt flagged as against its usage policy. It is
 // not the request at fault, as another 400 is: another account or model
-// may answer it (#248).
+// may answer it (#248). It reads what the vendor said, not the request
+// a relay echoes in its error (provider.Unechoed, #10873).
 func policyRefusal(raw []byte) (string, bool) {
+	raw = provider.Unechoed(raw)
 	if said, ok := nimScreened(raw); ok {
 		return refusedNote("content_safety") + " — " + said, true
 	}
