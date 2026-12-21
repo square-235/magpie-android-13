@@ -139,6 +139,8 @@
 </nav>
 
 <main class="view" id="view-agents">
+  <div class="row-head ag-head" id="agHead" hidden><input class="sess-filter ag-q" id="agQ" type="search" spellcheck="false" autocomplete="off" placeholder="Search agents…" aria-label="Search agents…" data-tp hidden></div>
+  <p class="set-none ag-none" id="agNone" role="status" hidden></p>
   <div class="list" id="agents"></div>
   <section class="profiles">
     <span class="label" data-t>Profiles</span>
@@ -271,6 +273,10 @@
       <div class="row pref app-only">
         <div class="who"><div class="name" data-t>Click the tray icon to</div></div>
         <div id="traySegs"></div>
+      </div>
+      <div class="row pref app-only" id="trayActivityRow" hidden>
+        <div class="who"><div class="name" data-t>Tray icon shows requests in progress</div></div>
+        <div id="trayActivitySegs"></div>
       </div>
       <div class="row pref app-only" id="panelKeyRow">
         <div class="who"><div class="name" data-t>Quick panel shortcut</div><div class="sub" hidden></div></div>
