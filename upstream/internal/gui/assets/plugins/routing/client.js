@@ -1604,6 +1604,8 @@ function routingPage(part) {
       // turn after the probe's goes back to the fastest
       case "probe": return t("{who} answered this conversation last, but Speed first gives one request in five to one not measured lately, and this new turn is it: turn {n} goes to {first}, which is sent the conversation afresh.", { who: last, first: who(r.order[0]), n: a.turn });
       case "measured": return t("{who} answered the last turn as Speed first's try of it, and is measured now, so turn {n} goes back to the fastest, {first}.", { who: last, first: who(r.order[0]), n: a.turn });
+      // By weight: the one kept for its cache ran past its share
+      case "share": return t("{who} answered this conversation last, but it has taken more than its share by weight, so turn {n} goes to {first}, which is sent the conversation afresh.", { who: last, first: who(r.order[0]), n: a.turn });
       case "hours": return t("{who} answered this conversation last, by rule {rule}, but the rule's hours are over, so turn {n} goes where the group routes it.", { who: last, rule: r.rule?.ended, n: a.turn });
       case "no-cache": return t("{who} answered this conversation last, but the vendor then read only {r} tokens of it from its cache and wrote {w} — not worth staying for.", { who: last, r: tokens(a.cacheRead || 0), w: tokens(a.cacheWrite || 0) });
       case "cold": return t("{who} answered this conversation {d} ago, longer than the 5 minutes a vendor keeps a prompt cached — so routing decides afresh.", { who: last, d: ago });
@@ -4417,7 +4419,7 @@ function routingPage(part) {
           : b === "sooner" ? rowQuota(f, "{n} used · one renewing sooner goes first", "{n} left · one renewing sooner goes first")
           : b === "own" ? rowQuota(f, "{n} used · behind by its provider's own routing ({mode})", "{n} left · behind by its provider's own routing ({mode})", { mode: t(modeOf(w.routing)[0]) })
           : soon ? rowQuota(f, "{n} used · renews in {d}", "{n} left · renews in {d}", { d: dur(soon - n) }) : rowQuota(f, "{n} used", "{n} left");
-      } else if (w.kind === "account") s = (!day && (winParts(w, card, w.model)[0]?.line || cardBalance(w) && t("{n} left", { n: cardBalance(w) }))) || (!day && cardError(w) ? t("Allowance unavailable — hover for why") : !day && !card && seatFreeModel(w) ? t("free · costs nothing") : t("what's left not known yet"));
+      } else if (w.kind === "account") s = (!day && (leadPart(winParts(w, card, w.model), card)?.line || cardBalance(w) && t("{n} left", { n: cardBalance(w) }))) || (!day && cardError(w) ? t("Allowance unavailable — hover for why") : !day && !card && seatFreeModel(w) ? t("free · costs nothing") : t("what's left not known yet"));
       // another computer's magpie not weighed here: its card as the Usage
       // page read it from there, or why it couldn't (Yi_timeL on X: its
       // ChatGPT said "one key" under a Claude with its week)
@@ -4476,8 +4478,8 @@ function routingPage(part) {
       const all = day || w.balance != null ? [] : winParts(w, card, w.model);
       const fig = figure || (mine && w.known ? v : null);
       const told = fig && (fig.usedWindow || (all.length === 1 ? all[0].x.name : ""));
-      const lead = mine && !out && !w.known && w.kind === "account" && !day;
-      const wp = all.slice(lead ? 1 : 0).filter((pt) => !gone.some((x) => x.name === pt.x.name) && pt.x.name !== told);
+      const lead = mine && !out && !w.known && w.kind === "account" && !day ? leadPart(all, card) : null;
+      const wp = all.filter((pt) => pt !== lead && !gone.some((x) => x.name === pt.x.name) && pt.x.name !== told);
       const sig = wp.map((p) => p.k + "\u0000" + p.v + "\u0000" + p.r).join("\u0001");
       if (row.wn.dataset.sig !== sig) {
         row.wn.dataset.sig = sig;
@@ -6719,6 +6721,15 @@ function routingPage(part) {
       return shortWindow(w.name) + " " + (Number.isInteger(p) ? p : p.toFixed(1)) + "%";
     });
     return parts.length ? t(left ? "{n} left" : "{n} used", { n: parts.join(" · ") }) : "";
+  }
+  // leadPart: of a card's windows in parts (winParts), the one a row not
+  // weighed says beside its name: its bar's window (barWindow), so the
+  // words and the bar under them are one window (chet030714 on X: "Gemini
+  // · 5h 98.3% left" over the week's bar, 23.7% of it); the first with
+  // no bar. q: the card the parts are of
+  function leadPart(parts, q) {
+    const x = q && parts.length ? barWindow(familyWindows(stopping(q).windows) || []) : null;
+    return (x && parts.find((p) => p.x.name === x.name && (p.x.pool || "") === (x.pool || ""))) || parts[0] || null;
   }
   // planSeat: w as its row's bar and figure say it, the plan's window
   // (planWindow) of what the Usage page read for the account or key that
@@ -14008,11 +14019,12 @@ function routingPage(part) {
               : follows ? t("Sent at the group's speed whatever the agent asks")
               : m.ownFast
               ? (on ? t("Asked for OpenAI's fast mode (service_tier \"priority\") whatever the agent asks: quicker, at a higher price, where your provider serves it. One that turns it away is asked without it") : t("Sent as the agent asks"))
+              : on && m.fastExtra ? t("Sent in its vendor's fast mode whatever the agent asks: quicker, at a higher price, billed by Anthropic as extra usage")
               : (on ? t("Sent in its vendor's fast mode whatever the agent asks: quicker, at a higher price") : t("Sent at its vendor's usual speed"));
             fb.onclick = (ev) => pickFrom(t("Speed"), fb, ev, [
               ...(d.speed ? [{ value: "", label: t("Follow the group"), note: t("the group's speed") }, { value: "standard", label: t("Standard speed"), note: t("as the agent asks") }]
                 : [{ value: "", label: t("Standard speed"), note: t("as the agent asks") }]),
-              { value: "fast", label: t("Fast"), note: t("quicker, at a higher price") },
+              { value: "fast", label: t("Fast"), note: t(m.fastExtra ? "quicker, at a higher price, billed by Anthropic as extra usage" : "quicker, at a higher price") },
               // Ultrafast where an account offers it; else its row, dimmed,
               // says why. Said on Fast's row, it read as Fast turned away
               // (an X report: "无法打开fast模式, 提示这里没有账号…提供极速")

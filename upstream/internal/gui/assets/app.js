@@ -5546,7 +5546,9 @@ function freeBadge(plan, zero) {
 // client shows it (a free one's beside its FREE)
 function rateTag(rate = 0, was = 0) {
   if (!(rate > 0) && !(was > rate)) return null;
-  const times = (n) => (n < 0.01 ? "<0.01" : String(+n.toFixed(2))) + "×";
+  // three decimals, as peaktag's creditRate: InkStone's 书生-A1.5 is 0.004×
+  // and its S2.1-Flash 0.008×, which two decimals both read as "<0.01×"
+  const times = (n) => (n < 0.001 ? "<0.001" : String(+n.toFixed(3))) + "×";
   const tag = el("span", "badge rate");
   if (was > rate) tag.append(el("s", "", times(was)));
   if (rate > 0) tag.append(el("span", "", times(rate)));
@@ -5826,7 +5828,11 @@ function fastToggle(o) {
       : t("Ask your provider for OpenAI's fast mode (service_tier \"priority\") on {model} for {agent}: quicker, at a higher price, where it serves it", { model: name, agent }))
     : o.fast && o.ultra ? t("{model} is sent Ultrafast for {agent} where the account offers it, and fast where it doesn't. Click to send it at the usual speed", { model: name, agent })
     : o.fast && o.ultraOk ? t("{model} is sent fast for {agent}: quicker, at a higher price. Click to send it Ultrafast, where the account offers it", { model: name, agent })
+    // a Claude account's (fastExtra): Anthropic bills it as extra usage
+    // whatever the plan has left (k0255947 on X)
+    : o.fast && o.fastExtra ? t("{model} is sent fast for {agent}: quicker, at a higher price, billed by Anthropic as extra usage. Click to send it at the usual speed", { model: name, agent })
     : o.fast ? t("{model} is sent fast for {agent}: quicker, at a higher price. Click to send it at the usual speed", { model: name, agent })
+    : o.fastExtra ? t("Send {model} fast for {agent}: quicker, at a higher price, billed by Anthropic as extra usage", { model: name, agent })
     : t("Send {model} fast for {agent}: quicker, at a higher price", { model: name, agent });
   b.setAttribute("aria-pressed", String(!!o.fast));
   b.setAttribute("aria-label", t(o.fast && o.ultra ? "Ultrafast" : "Fast"));
@@ -11806,7 +11812,7 @@ function renderModels(p) {
     why.textContent = decideOnly(p) ? t("Agents never see them: a routing group picks one as its classifier.")
       : !picks && draft.picking ? t("Pick a model first.")
       : !picks && draft.none ? t("None selected: no agent or routing group uses its models. Its balance and usage still show. Click a model to pick it.")
-      : bestChosen() && !draft.unlisted ? t(BEST_TIP, { n: 24 })
+      : bestChosen() && !draft.unlisted ? t(BEST_TIP, { n: 48 })
       : freeChosen() && !draft.unlisted ? t(FREE_TIP)
       : draft.unlisted ? t(picks ? "Agents don't see them: only the routing groups they are in use them." : "Vendor's list: agents don't see it, the routing groups its models are in use up to {n} of it (dashed). Click a dashed one to pick just it.", { n: 24 })
       : t(picks ? "Agents see the models picked." : "Vendor's list: agents see up to {n} of its models (dashed), and those it lists later. Click a dashed one to pick just it.", { n: 24 });
@@ -12244,7 +12250,7 @@ function renderModels(p) {
   const servesOpts = [["list", "Vendor's list", "Serve the vendor's list, up to {n} of it (dashed), models it lists later too"], ["picked", "Picked only", "Serve only the models picked"], ["best", "Best in family", BEST_TIP], ["free", "Free only", FREE_TIP], ["none", "Usage only", "Route nothing to it: no agent or routing group uses its models, and those it lists later aren't added. Its balance and usage still show."]].map(([v, name, tip]) => {
     const b = el("button", "opt", t(name));
     b.dataset.serves = v;
-    b.title = t(tip, { n: 24 });
+    b.title = t(tip, { n: v === "best" ? 48 : 24 });
     b.onclick = () => {
       if (v !== "picked" && (draft.chosen[0] || draft.match?.[0])) picksLeft = { id: p.id, picks: [...draft.chosen], match: draft.match };
       if (v !== "picked") { draft.chosen = []; draft.match = []; draft.typed = ""; draft.none = v === "none"; draft.best = v === "best"; draft.free = v === "free"; draft.picking = false; }
@@ -12902,42 +12908,8 @@ function signInPage(url, id = signing.id) {
   });
 }
 
-async function followSignIn(id) {
-  while (signing?.id === id && signingOpen()) {
-    await new Promise((r) => setTimeout(r, 800));
-    let st;
-    try { st = await api("signin/" + id); } catch (e) {
-      // magpie has no such sign-in any more (its 404 is plain text): it
-      // restarted, or another sign-in to the same subscription took its
-      // place. Asking again would spin forever (Bjing on Discord).
-      if (e.status != 404 || signing?.id != id) continue;
-      signing = { ...signing, state: "failed", error: t("magpie stopped waiting for this sign-in: it restarted, or another sign-in to this subscription took its place. Try again.") };
-      return renderProviders();
-    }
-    if (signing?.id !== id) continue;
-    if (st.state === "waiting" || st.state === "installing") {
-      // the CLI it needed is in: now the vendor's page can open
-      if (signing.state === "installing" && st.state === "waiting" && st.url && !st.opened && !signing.linkOnly) {
-        signInPage(st.url, id);
-      }
-      if (signing.state !== st.state || signing.url !== st.url || signing.code !== st.code || signing.installDone !== st.installDone) {
-        signing = { ...st, ...signingKept(), callbackURL: signing.callbackURL, callbackSubmitting: signing.callbackSubmitting, callbackSubmitted: signing.callbackSubmitted, callbackError: signing.callbackError };
-        renderProviders();
-        copyCodeOnce();
-      }
-      continue;
-    }
-    if (st.state === "done") return signedIn(st);
-    // a failed one keeps its site and way, for Try again
-    signing = st.state === "canceled" ? null : { ...st, ...signingKept() };
-    renderProviders();
-  }
-}
-
-// signingKept: a sign-in's site, way, account and proxy across updates
-function signingKept() {
-  return { site: signing.site, method: signing.method, inputs: signing.inputs, forUser: signing.forUser, picked: signing.picked, askProxy: signing.askProxy, customProxy: signing.customProxy, openError: signing.openError, linkOnly: signing.linkOnly, linkAsked: signing.linkAsked };
-}
+// followSignIn polls a running sign-in until it finishes (signsheets.js).
+const followSignIn = (id) => import("./signsheets.js").then(() => followSignInNow(id), () => {});
 
 // signInProxyOf: the proxy an account's sign-in goes through when none is
 // picked, as the server picks it (#1663): the account's own, else its
