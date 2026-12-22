@@ -229,6 +229,10 @@ type Model struct {
 	// Tag is a plugin's own few words on the model (plugin.Model's Tag),
 	// shown beside it as written; "" is none.
 	Tag string `json:",omitempty"`
+	// Note, on a routing group of magpie's Codex catalog, is the user's
+	// own word on it (provider.Entry.Note): its entry's description, in
+	// place of its name (codexcat's madeEntry). Never stored.
+	Note string `json:"-"`
 	// Reasoning is set on a model that thinks, whether or not it takes
 	// levels: mimo-v2.6-flash thinks with a switch alone (#402).
 	Reasoning bool `json:",omitempty"`
@@ -579,6 +583,16 @@ var reasoningOffProviders = map[string]struct{}{
 	"kimi-code-plan-global": {},
 }
 
+// reasoningOffFamilies are models.dev families a provider serves with the
+// off effort although models.dev lists no toggle for them. OpenCode Go's
+// deepseek-v4.1-flash is listed with low/high/max only, yet a request with
+// reasoning_effort "none" finished with 0 reasoning tokens in OpenCode Go's
+// own request log (iwinux on Discord, 12-22); flash-fast is the same model
+// (one canonical id) with the toggle listed.
+var reasoningOffFamilies = map[string]map[string]bool{
+	"opencode-go": {"deepseek-flash": true, "deepseek-flash-fast": true},
+}
+
 // efforts are the reasoning levels models.dev says the model takes. A
 // toggle adds the off level only for providers whose APIs verified it;
 // other providers keep their listed levels because they may reject "none".
@@ -593,7 +607,8 @@ func (m mdModel) efforts(providerID string) []string {
 			out = r.Values
 		}
 	}
-	if _, ok := reasoningOffProviders[providerID]; ok && toggle && len(out) > 0 && !slices.Contains(out, "none") {
+	_, verified := reasoningOffProviders[providerID]
+	if (verified && toggle || reasoningOffFamilies[providerID][m.Family]) && len(out) > 0 && !slices.Contains(out, "none") {
 		return append([]string{"none"}, out...)
 	}
 	return out
@@ -670,17 +685,29 @@ func Window(n int) int {
 
 var modelsDevURL = "https://models.dev/api.json" // a var for tests
 
+type loadedCatalog struct {
+	mdev map[string]mdProvider
+	gen  int
+}
+
 var (
 	// loadMu guards loading and Reset: a background Sync (fresh.go) resets
-	// while a call is pricing its model
-	loadMu sync.Mutex
-	loaded bool
+	// while a call is pricing its model. Once loaded, loadedSnap serves
+	// loadGen's fast path lock-free so hot readers do not stampede on loadMu
+	// (#10997).
+	loadMu     sync.Mutex
+	loaded     bool
+	loadedSnap atomic.Pointer[loadedCatalog]
 	// built are Provider's lists of this load, by provider: dsh's wiring
 	// asks for them every 30 seconds, and each built every model again.
-	// gen counts Resets, so a list built from an older load isn't kept.
-	built map[string][]Model
-	gen   int
-	mdev  map[string]mdProvider
+	// builtMu lets concurrent readers share hits without contending on loadMu.
+	// gen counts Resets/idle drops; builtGen counts Resets only (built survives
+	// dropIdleLoad).
+	builtMu  sync.RWMutex
+	built    map[string][]Model
+	builtGen int
+	gen      int
+	mdev     map[string]mdProvider
 	// images are the models, by bare id, most of the providers serving
 	// them say take images (a few mislabel a text model)
 	images map[string]bool
@@ -759,9 +786,16 @@ func load() map[string]mdProvider {
 // loadGen is load with the Reset count it was loaded at, read under the
 // same lock, so what is built of it is kept for that load alone.
 func loadGen() (map[string]mdProvider, int) {
+	if snap := loadedSnap.Load(); snap != nil {
+		loadUsed()
+		return snap.mdev, snap.gen
+	}
 	loadMu.Lock()
 	defer loadMu.Unlock()
 	loadUsed()
+	if snap := loadedSnap.Load(); snap != nil {
+		return snap.mdev, snap.gen
+	}
 	if !loaded {
 		loaded = true
 		func() {
@@ -1035,6 +1069,7 @@ func loadGen() (map[string]mdProvider, int) {
 			}
 		}()
 	}
+	loadedSnap.Store(&loadedCatalog{mdev: mdev, gen: gen})
 	return mdev, gen
 }
 
@@ -1044,8 +1079,12 @@ func loadGen() (map[string]mdProvider, int) {
 // for a moment, and would answer for the old catalog meanwhile.
 func Reset() {
 	loadMu.Lock()
+	loadedSnap.Store(nil)
 	loaded = false
+	builtMu.Lock()
 	built = nil
+	builtGen++
+	builtMu.Unlock()
 	gen++
 	resets.Add(1)
 	mdev, images, inputs, windows, outputs, efforts, thinks, names, listed, canonical, labs, normal = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
@@ -1623,22 +1662,22 @@ func Provider(id string) []Model {
 // reads it: every provider's model list is built from it on each look at
 // the catalog, and the copies were a third of what building them took.
 func ProviderShared(id string) []Model {
-	loadMu.Lock()
+	builtMu.RLock()
 	out, ok := built[id]
-	at := gen
-	loadMu.Unlock()
+	at := builtGen
+	builtMu.RUnlock()
 	if ok {
 		return out
 	}
 	out = slices.Clip(provider(load(), id))
-	loadMu.Lock()
-	if at == gen {
+	builtMu.Lock()
+	if at == builtGen {
 		if built == nil {
 			built = map[string][]Model{}
 		}
 		built[id] = out
 	}
-	loadMu.Unlock()
+	builtMu.Unlock()
 	return out
 }
 
