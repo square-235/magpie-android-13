@@ -273,6 +273,10 @@ func (s *Server) serveRetrieval(w http.ResponseWriter, r *http.Request, path, op
 		last := i == len(tries)-1
 		call.Provider, went = c.p.ID, c.model
 		base := strings.TrimRight(c.p.OpenAIBase(), "/")
+		if _, ok := req.(*decisionRequest); ok {
+			// the Decisions URL the user gave the key, else the same base (#5749)
+			base = strings.TrimRight(c.p.DecisionsBase(), "/")
+		}
 		tried := side.try(c)
 		msg := ""
 		// asked in the vendor's own shape where it has no OpenAI-style one
@@ -313,7 +317,12 @@ func (s *Server) serveRetrieval(w http.ResponseWriter, r *http.Request, path, op
 		if nat != nil {
 			out, ctype = nat.body, cmp.Or(nat.ctype, "application/json")
 		} else {
-			out, ctype, err = req.forModel(c.model)
+			if a, ok := req.(*audioForm); ok {
+				a.held = keyHeldAt(r, c.p)
+			}
+			if out, ctype, err = req.forModel(c.model); err == nil && ctype == "application/json" {
+				out = heldBody(r, c.p, provider.Chat, c.model, out)
+			}
 		}
 		if err != nil {
 			tried(400, err)

@@ -688,7 +688,8 @@ function privacyModelRow(box, why) {
 // foot, and PP-OCR with Hold back another under it; devjia on Discord:
 // How it's found's Advanced and the page's own were two on one page).
 // It holds each part's rows in the page's order (moreRows): the local
-// model's (pmfolder.js), PP-OCR's (ocrRow), the images' own, then how
+// model's (pmfolder.js), PP-OCR's (ocrRow), the images' own, how a new
+// routing group is masked (newGroupsRow), then how
 // long recorded gateway conversations are kept (sessions' settings.js),
 // then the skill check's switch (skillcheckpref.js, gandli on X).
 // It goes when no part has a row. A part says whether a value of its
@@ -845,25 +846,83 @@ function ocrRow(s) {
     }
     wordFocusBack(f);
     ruleBulk(s, rsel);
-    if (s.redact || s.redactPersonal || (s.redactWords || []).length) redactRouteRow(s);
+    const live = maskMasterRow(s, keep);
+    if (live) redactRouteRow(s);
     unmaskedRow(s);
     maskSetRow(s, ssel);
     // after the rules in how a value is found, waiting with them while
     // nothing is masked
     const find = $("#findList");
+    const finds = live && (s.redact || s.redactPersonal);
     // the local model's rows go with it (privacyModelRow draws none then)
-    if (!(s.redact || s.redactPersonal)) privacyFold("pm", []);
-    if (find) imageRows(find, s, keep, s.redact || s.redactPersonal ? "" : t("Turn on Mask secrets or Mask personal data first"));
+    if (!finds) privacyFold("pm", []);
+    newGroupsRow(s, keep, live);
+    if (find) imageRows(find, s, keep, finds ? "" : t("Turn on Mask secrets or Mask personal data first"));
   };
 }
 
+// newGroupsRow: how a routing group starts masked as it is made (bxgz233
+// on X, whose groups change often), in the group editor's own words. It
+// changes no group there is, so few set it: under Advanced. Out of sight
+// while nothing is masked or routing groups are off in Plugins › Built-in.
+function newGroupsRow(s, keep, live) {
+  if (!live || featuresOff.has("groups")) return void privacyFold("groups", []);
+  const r = el("div", "row pref new-groups-row");
+  r.id = "redactNewGroupsRow";
+  const who = el("div", "who"), val = el("div", "val");
+  who.append(el("div", "name", t("New routing groups")));
+  val.append(segs([["", t("Follow providers")], ["on", t("Always masked")]], s.redactNewGroups ? "on" : "", (v) => savePrefs({ ...keep, redactNewGroups: v === "on" })));
+  r.append(who, val);
+  privacyFold("groups", [r], !!s.redactNewGroups);
+}
+
+// maskMasterRow: masking's one switch, first on the page (hgk0x on X: the
+// masking page's Turn off sent them here, and nothing here said whether
+// masking as a whole was off). Off (maskingOff) masks nothing, the user's
+// own words neither, and keeps every choice under it, which applies again
+// once it is on (masking.Live); on with nothing chosen, it masks secrets.
+// It reads on as the masker is: a choice made, masking not turned off.
+// Turned off, the choices under it wait out of sight; with nothing chosen
+// they stay, to choose from. It returns whether masking is on.
+function maskMasterRow(s, keep) {
+  const list = $("#maskMasterList");
+  const chosen = !!(s.redact || s.redactPersonal || s.redactWords?.length);
+  const live = !s.maskingOff && chosen;
+  // off in Plugins › Built-in, its own row (featOff) says so in its place
+  const drawn = !!list && s.builtins?.find((f) => f.id === "redact")?.on !== false;
+  for (const id of ["findList", "redactList", "maskActList", "maskTryList"]) {
+    const l = $("#" + id), h = l?.previousElementSibling;
+    if (!l) continue;
+    l.hidden = drawn && !!s.maskingOff;
+    if (h?.classList.contains("row-head")) h.hidden = l.hidden;
+  }
+  if (!drawn) return live;
+  const r = el("div", "row pref");
+  r.id = "maskMasterRow";
+  const who = el("div", "who");
+  who.append(el("div", "name", t("Masking")));
+  if (!live) who.append(el("div", "sub", t(s.redactWords?.length ? "Requests go to vendors as they are, your masked words too" : "Requests go to vendors as they are")));
+  const val = el("div", "val");
+  val.append(segs([["off", t("Off")], ["on", t("On")]], live ? "on" : "off", (v) => {
+    if (v === "off") return savePrefs({ ...keep, maskingOff: true });
+    if (s.redactPersonal) window.hideAccounts?.set(true, true);
+    savePrefs({ ...keep, maskingOff: false, ...(chosen ? {} : { redact: true }) });
+  }));
+  r.append(who, val);
+  list.prepend(r);
+  return live;
+}
+
 // Plugins › Built-in › Masking's own line (featGo): on, with nothing
-// chosen to mask, it says so beside the way to Settings › Privacy & Security, where
+// chosen to mask or masking turned off in Settings, it says so beside the way to Settings › Privacy & Security, where
 // what to mask is chosen (the scattered settings audit after netube99 on X)
 featWho.redact = (line, f) => {
   if (!f.on) return;
   // Settings' own read: /api/state's has no masking fields
-  const say = () => { const s = prefs; if (s && !(s.redact || s.redactPersonal || s.redactWords?.length)) line.prepend(el("span", "warn", t("Nothing is masked yet")), line.childNodes.length ? " · " : ""); };
+  const say = () => {
+    const s = prefs;
+    if (s && (s.maskingOff || !(s.redact || s.redactPersonal || s.redactWords?.length))) line.prepend(el("span", "warn", t(s.maskingOff ? "Masking is off: requests go to vendors as they are" : "Nothing is masked yet")), line.childNodes.length ? " · " : "");
+  };
   if (prefs) say(); else loadSettings().then(say, () => {});
 };
 
