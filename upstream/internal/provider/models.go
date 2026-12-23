@@ -2211,19 +2211,21 @@ func (p Provider) exposedOf(avail []catalog.Model) []catalog.Model {
 		return out
 	}
 	picks := p.Models
-	if _, _, ok := p.live(); ok && p.Account != nil && (p.Account.unusable != nil || p.Account.listedOnly) {
+	if _, _, ok := p.live(); ok && p.listBinds() {
 		// A Copilot account is served what its list offers it, less what
 		// it was refused: a pick its list doesn't have (#371: gpt-6-luna,
 		// not in a Student plan's) or that it was refused is left out;
 		// with none left, as if none were picked. A ChatGPT account's
 		// too: a pick made while its list had gpt-5.5 stayed offered after
 		// the list dropped it, and the backend refused every request for
-		// it (#4772). It comes back when the list has it again.
-		picks = slices.DeleteFunc(slices.Clone(picks), func(id string) bool { _, ok := at[id]; return !ok })
+		// it (#4772). It comes back when the list has it again. One the
+		// user typed in while the list lacked it is offered (ByHand), and
+		// so is one the list still has but hides (keptPick).
+		picks = slices.DeleteFunc(slices.Clone(picks), func(id string) bool { _, ok := at[id]; return !ok && !p.keptPick(id) })
 	} else if p.Account != nil && p.Account.unusable != nil {
 		// with no list fetched, a pick the account can't be served (a
 		// ZCode Start Plan account's GLM-5.3) is left out all the same
-		picks = slices.DeleteFunc(slices.Clone(picks), p.Account.unusable)
+		picks = slices.DeleteFunc(slices.Clone(picks), func(id string) bool { return p.Account.unusable(id) && !p.typedByHand(id) })
 	}
 	if len(picks) > 0 || len(p.Match) > 0 {
 		// with patterns (Match), the models they match after the picks,
@@ -3819,7 +3821,61 @@ func makerListPrice(m string) (catalog.Price, bool) {
 	if pr, ok := catalog.PricedBy(makerPriceCatalogs(), m); ok {
 		return pr, true
 	}
-	return publishedPrice(m)
+	if pr, ok := publishedPrice(m); ok {
+		return pr, true
+	}
+	return subqListPrice(m)
+}
+
+// subqFamily is a SubQ model id, after any host's prefix and lower-cased:
+// its family (savant or snap) and a version, latest or preview, as SubQ's
+// own API names them (GET https://api.subq.ai/v1/models, read 2026-12-23:
+// subq-savant-1.4, -1.5, -latest; subq-snap-1.1, -1.2, -1.3, -latest,
+// -preview). OpenCode Zen's subq-savant-1.4-free, which it serves at $0,
+// is not one.
+var subqFamily = lazyre.New(`^subq-(savant|snap)-(?:latest|preview|[0-9]+(?:\.[0-9]+)*)$`)
+
+// subqPrices are SubQ's list prices per 1M tokens, by family: SubQ prices
+// a family, not a version, "at the same price for any prompt length"
+// (https://subq.ai/pricing, read 2026-12-23; the models page,
+// https://docs.subq.ai/using-the-api/models/, gives each model its
+// family's): SubQ Savant $0.10 input, $0.50 output, $0.01 cached input;
+// SubQ Snap $0.04 text input ($0.08 image input, which a price here has
+// no part for), output free; the page gives Snap no cached-input price, so
+// a cached token is counted as the input it is, not as free. The page's "50% off through December 27th"
+// is a promotion and not the list price, as models.dev's subq catalog
+// lists subq-savant-1.4 at the list price too. SubQ's models API gives no
+// price, so a version SubQ adds is priced at its family's with no change
+// here (jimlee0824v2 on X: subq-savant-1.5 and subq-snap-1.3 had none).
+var subqPrices = map[string]catalog.Price{
+	"savant": {Input: 0.10, Output: 0.50, CacheRead: 0.01},
+	"snap":   {Input: 0.04, CacheRead: 0.04},
+}
+
+// subqListPrice is a SubQ model's price: models.dev's subq catalog's when
+// it lists the model, else SubQ's list price for its family (subqPrices),
+// by any spelling (subquadratic/subq-savant-1.5, SUBQ-SNAP-1.3). A
+// reseller's price for it (models.dev's kilo, openrouter, vercel at the
+// promotion's half) is never taken for SubQ's.
+func subqListPrice(m string) (catalog.Price, bool) {
+	id := strings.TrimSpace(m)
+	if i := strings.LastIndexByte(id, '/'); i >= 0 {
+		id = id[i+1:]
+	}
+	// asked for every model no catalog prices, on each Providers poll: the
+	// match and the lower-casing only for what starts as SubQ's ids do
+	if len(id) < 5 || !strings.EqualFold(id[:5], "subq-") {
+		return catalog.Price{}, false
+	}
+	id = strings.ToLower(id)
+	f := subqFamily.FindStringSubmatch(id)
+	if f == nil {
+		return catalog.Price{}, false
+	}
+	if pr, ok := catalog.PricedBy([]string{"subq"}, id); ok {
+		return pr, true
+	}
+	return subqPrices[f[1]], true
 }
 
 // publishedPrices are list prices a maker publishes for a model models.dev
@@ -4061,6 +4117,13 @@ func tariffOf(s settings.Settings, p Provider, known bool, model string) (catalo
 		// hours: the user's is the off-peak one, as its list price is, so
 		// setting one keeps the split (treeman on Discord)
 		pr.Peak = p.PeakOf(model)
+		// a key's own rate (KeyPriceRates) bills against it too: one
+		// price for the model can't be what two keys at 0.08 and 0.15
+		// both pay (cxzlw on Discord); the provider's rate leaves it as
+		// set
+		if p.ownKeyRate > 0 {
+			pr = pr.Times(p.ownKeyRate)
+		}
 		return pr, true
 	}
 	if !known {
@@ -4484,9 +4547,10 @@ func grokBuildBase(l string) (string, bool) {
 // agyGeminiNames are Antigravity's ids of Gemini models whose Gemini API
 // id names no generation, by that id. yapechan on Discord: Usage showed
 // gemini-4-helium with tokens and no cost. Antigravity lists it beside
-// gemini-4-hydrogen and gemini-4-neon; Google's Gemini API, and models.dev's
-// google and google-vertex entries, name it gemini-helium (released
-// 2026-12-18, $1.50 in, $7.50 out, $0.075 cached, as Gemini 4 Hydrogen).
+// gemini-4-hydrogen and gemini-4-neon; Google's Gemini API and Vertex AI,
+// and models.dev's google entry, name it gemini-helium (released
+// 2026-12-18, $1.50 in, $7.50 out, $0.075 cached, as Gemini 4 Hydrogen;
+// models.dev's google-vertex entry had no Helium on 12-22).
 var agyGeminiNames = map[string]string{
 	"gemini-4-helium": "gemini-helium",
 }
@@ -4746,6 +4810,11 @@ type Entry struct {
 	// Shared are a group's levels its members have in common: its Efforts,
 	// unless the group names its own (Group.Levels).
 	Shared []string `json:"-"`
+	// LevelsNamed is set on a routing group whose levels the user named
+	// (Group.Levels): its Efforts are theirs, which Codex isn't offered
+	// Persistent beside, nor Ultra unless max is among them (codexcat's
+	// ultraHere and persistentHere), as the group's own list isn't
+	LevelsNamed bool `json:"-"`
 	// Reasoning is set on a model that thinks, levels or not: one with a
 	// thinking switch alone has it and no Efforts (a group's: a member
 	// thinks).
