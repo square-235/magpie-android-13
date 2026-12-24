@@ -68,6 +68,21 @@ sideways scroll. MCP and Skills, every language, Chromium and WebKit;
 `MAGPIE_ASSETS` selects older assets to see it fail, `BROWSER`, `LANGS`
 and `WIDTHS` narrow a run.
 
+`library-mcp-tool-defaults.test.cjs` checks a tool's default arguments
+(rigentei on X), folded beside the tool's name in a server's tool list.
+Folded it names those set, never a value, and one that isn't filled in is
+amber. Opened, each argument of the tool's schema has a field, or the app's
+menu where it takes a few values; a field saves when it is left, one
+request for one argument, Escape puts it back, and a page drawn anew under
+the typing sends nothing half-typed. The tool's own default is the field's
+hint and said to be that, and a tool with nothing set has its chevron
+without the pointer over it. A default the tool no longer has, or of the
+wrong type, says so where it is edited, a save refused keeps the text, and
+the agents connected to the server directly are named. Every
+language at 980px and 420px, Chromium and WebKit; `MAGPIE_ASSETS` selects
+older assets to see it fail, `BROWSER` and `LANGS` narrow a run, and
+`SHOTS` names a folder for pictures in both themes.
+
 `library-mcp-health-late.test.cjs` checks that a server shown as not
 working is asked about again (李飞 on Discord: a local server another app
 starts after magpie stayed "connection refused" until a restart). While
@@ -247,6 +262,15 @@ the real switch request, in all five languages at 980px and 420px on
 Chromium and WebKit. It covers hooks, service, both and pure pages, with
 and without reads, in the sidebar and replacing a built-in page. All APIs
 are fixtures; no plugin host or local service runs.
+
+`plugin-panel-ground.test.cjs` reads the pixels of a plugin's panel in
+Settings › Plugins and in a provider's editor: what the panel draws nothing
+on is its card's colour (Gray's "Connecting to Gray plugin…" was a grey
+block in the white card), a ground the panel sets itself is kept, and a
+plugin's page still has the window's ground. All five languages, light and
+dark, at 1280px and 420px, on Chromium and WebKit. `MAGPIE_ASSETS` and
+`MAGPIE_BRIDGE` select an older window and bridge to see it fail, and
+`ARTIFACT_DIR` keeps the screenshots.
 
 `plugin-page-busy.test.cjs` checks the header pill for a plugin page at work
 that the reader left (chen on Discord: a chat left mid-answer). The page
@@ -720,6 +744,17 @@ at 440px, in English, Chinese, Japanese and German on Chromium and WebKit.
 
 ```sh
 node --test internal/gui/tests/agent-unreachable.test.cjs
+```
+
+`model-unserved.test.cjs` checks an agent on a model magpie can't serve any
+more: its line names the model and says to pick another, with no Reconnect,
+the tray's pill says the same in a dialog, and a refused pick is said in the
+window's language. An entry gone from the agent's file only keeps its
+Reconnect. Set `SHOTS` to a folder to keep screenshots. The window at 980 and
+420px and the tray panel, in every language, on Chromium and WebKit.
+
+```sh
+node --test internal/gui/tests/model-unserved.test.cjs
 ```
 
 `agent-layout.test.cjs` keeps the main window's agent names readable at 520,
@@ -1679,6 +1714,14 @@ Chromium's CPU):
 node --test internal/gui/tests/segs-glide.test.cjs
 ```
 
+`thumb-reduced-motion.test.cjs` clicks the header's tabs, a switch in
+Settings, the tray panel's tabs and the icon rail of the model picker, with
+motion allowed, reduced by the system and reduced in Settings. Reduced, no
+movement starts on the pill and it is under the pick at every frame;
+allowed, it glides once, for as long and on the curve it had. Chromium and
+WebKit, six languages, 900 or 440px and the panel's 420px. `MAGPIE_ASSETS`
+selects older assets to see it fail.
+
 `update-check.test.cjs` checks the version row: the button stays, dimmed,
 through a check, a second click asks nothing, and the answer puts it back.
 A read still out cannot draw "checking" over that answer. A row drawn again
@@ -2076,8 +2119,25 @@ listings asks whether to translate them with the model the route names, the
 descriptions stay as written and nothing is saved until an answer; Translate
 saves `translateOK` and the descriptions are translated, Keep as written saves
 Off and nothing is. In English nothing is asked. Nothing runs over; in Chromium
-and WebKit at 1100 and 420 wide, in every language. `MAGPIE_ASSETS` points it
-at another assets folder, to see it red on the old code.
+and WebKit at 1100 and 420 wide, in every language. Off picked in Settings
+shows what was translated as written at once, an answer on its way included,
+and Automatic translates it, also when the page was opened under Off (zh).
+`MAGPIE_ASSETS` points it at another assets folder, to see it red on the old
+code.
+
+`skill-abouts.test.cjs` (GoldenLoaf12h on X) opens the Library's skills with
+the market's translation already answered yes: a question of their own is over
+the list, the descriptions stay as written and one request went; the yes saves
+`translateSkills` alone and the rows are translated, the original in each
+row's tooltip, the filter finding a skill by either, the skill's page with
+Show original. What was sent is the descriptions and nothing else. A no is
+kept, an answer that can't be saved and settings that can't be read leave the
+originals, 200 skills are 11 requests behind the drawn list and a failure is
+one, a project's card is translated too, and Settings' Translation row says
+which it is and changes it. When they would go to another provider the
+question comes back naming it and what was translated stays; an answer is
+saved for its provider alone. In Chromium and WebKit at 980 and 420 wide, in
+every language. `MAGPIE_ASSETS` points it at another assets folder.
 
 `usage-ledger-chart.test.cjs` opens the Requests tab on what its requests add
 up to: a strip of four totals (tokens, requests, cost, the cache hit rate),
@@ -2240,7 +2300,7 @@ nothing; its own button posts every skill's name to
 nothing; Chromium and WebKit, in English and Chinese, with `/api/plugins`
 faked.
 
-`header-centre.test.cjs` sweeps a Windows window from 1100 to 560 points at
+`header-centre.test.cjs` sweeps a Windows window from 1270 to 560 points at
 text size 100, 110 and 125%, with an Update pill waiting (emo172, #442): the
 header's tabs never touch the buttons; whenever they aren't in the row
 they're in the middle of the window, and the closer-together tabs are tried
@@ -2254,6 +2314,13 @@ the six tabs left stand in the middle, and all of them back stand as they
 did; and at each width from 1000 to 560 tabs left out or put back, a
 plugin's page's among them, stand as a fresh fit stands them; Windows and
 Linux, Chromium and WebKit, in English and Chinese.
+
+`header-mark.test.cjs` lets Update's arrow and a page's busy mark come and go
+at each width from 1000 to 560 (煮酒 on Discord): the tabs stay in the middle
+of the window or in the row, where they were, and in the row move by no more
+than half of what came; both marks at once may still take them from the
+middle. With every tab and with three left out; Windows, Linux and a Mac,
+Chromium and WebKit, in English and Chinese.
 
 `library-row-open-scroll.test.cjs` opens the Default set of Library →
 Instructions, wheels down to the foot of the agents' list and clicks an
@@ -2596,6 +2663,25 @@ works as follows, in English and Chinese:
   The row then reads "S3 sync" with the bucket and server.
 - Edit opens the form with S3 picked, marked "S3 · on", and the fields as
   saved. The secret field is empty, with "saved" as its placeholder.
+
+`sync-user-agent.test.cjs` checks the User-Agent of S3 and WebDAV sync, for
+a server that takes a key only from the app it was made for (zxg1350480 on
+X, #11241). It is under Advanced, folded while there is none, and an empty
+one posts no field. A server's refusal and a value with a control character
+are said in the page's language, the sentences read from
+`internal/davsync/useragent.go`. One typed is posted, shown with Advanced
+open when the form is opened again, and posted empty when taken away. Each
+kind has its own, the other kinds none, and a pasted setup fills it in. All
+six languages at 390, 420 and 980px, Chromium and WebKit, nothing wider than
+the window or cut off. The API is faked.
+
+`sync-rows-narrow.test.cjs` checks the rows of Settings › Sync in a phone-wide
+window: a row's words keep 180px, its title is read whole, and its buttons and
+choices are inside the row, under the words where both don't fit (German's "Jetzt
+synchronisieren" and "Bearbeiten" cut the title at 390px); at 980px they are
+beside them. Sync refused, with a restore to undo, following the server, and
+off, in all six languages at 360, 390, 420 and 980px, Chromium and WebKit. The
+API is faked.
 
 `github-sync.test.cjs` checks that Settings offers GitHub beside WebDAV and
 S3 in English, Chinese, Traditional Chinese, Japanese and German at 900px and 440px. It verifies
@@ -3832,13 +3918,33 @@ comes onto it, and comes to rest after (no `.nav-play`, no part moved, a
 part shown only in play hidden, a drawn line whole); moving about inside a
 row plays it once, coming back plays it again; Agents is a bot, not a
 prompt. With the system's reduced motion, and with Settings' Reduce motion
-turned on before the motion loads and after, nothing plays. Every language,
+turned on before the motion loads and after, nothing plays. At rest the
+Library is a book closed along its spine, its pages turning from there, the
+< > of Artifacts are open and keep off the window's frame as they part, and
+a Sessions bubble's left edge runs into its tail in one line, wherever each
+is drawn (the sidebar, Usage's Sessions row, the Library's part bars;
+kolapapa2021 on X). Every language,
 Chromium and WebKit; `MAGPIE_ASSETS` selects older assets to see it fail,
 `BROWSER` and `LANGS` narrow a run.
 
 ```sh
 node --test internal/gui/tests/nav-motion.test.cjs
 ```
+
+## Boxes read in one step
+
+A page that is still loading, or watching a run, draws its rows and cards
+anew. `locator.boundingBox()` and `locator.evaluate()` find the element in
+one message and measure it in the next, so one replaced in between has no
+box and no style: the test fails on a page that is right, or an `if (box)`
+skips what it was to check (#7735, the Library's memory rows). Look up and
+measure in one `page.evaluate`, or in `locator.evaluateAll()`, which does
+both in one message: `one-step.cjs` has `boxes` (every box wanted, all at
+one moment), `cutOff` (parts that reach out of their box) and `overflows`
+(text wider than its element). A control is brought into sight
+by the reader's wheel before it is pressed (`reach` in `reader.cjs`): the
+page puts back a scroll of Playwright's own, sometimes only once the next
+control is being pressed (#9012, `library-memory-scope.test.cjs`).
 
 ## A page's first load has a minute
 
@@ -4204,4 +4310,15 @@ and 420px; `BROWSER`, `LANGS` and `WIDTHS` narrow a run:
 
 ```sh
 node --test internal/gui/tests/gateway-lan-fold.test.cjs
+```
+
+`provider-replay-thinking.test.cjs` checks a provider's Thinking tick under
+Advanced (mx_albert on Discord): off by default and posted once ticked; one
+saved on opens with Advanced open; left alone, a Save sends none; it shows
+only with a Chat address, as the address is typed or its API picked, and a
+signed-in account has none. Every language, Chromium and WebKit, at 1100px
+and 420px; `BROWSER` narrows a run:
+
+```sh
+node --test internal/gui/tests/provider-replay-thinking.test.cjs
 ```

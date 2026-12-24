@@ -7,11 +7,10 @@
 //   node site/deck.browser.mjs [screenshot-dir]
 // The page comes from deckPage(), headers and all, so it runs under the
 // CSP it ships with; deck.json is made from the same data as the build
-// makes it. Pictures come from a fake, never the network.
+// makes it. Nothing is asked of the network.
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { cards, deck } from "./credits.mjs";
 import { deckPage } from "./cards.js";
@@ -28,15 +27,6 @@ const rp = JSON.parse(await readFile(process.env.REPLAY_JSON || new URL("contrib
 const times = Object.fromEntries(rp.v.map((v, i) => [v, rp.t0 + rp.t[i] * 60]));
 const list = deck(cards(data.people, times, data.plugins));
 const deckJSON = JSON.stringify(list) + "\n";
-
-function png(n, rgb) {
-  const crc = (b) => { let c = ~0; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return ~c >>> 0; };
-  const chunk = (t, d) => { const b = Buffer.alloc(12 + d.length); b.writeUInt32BE(d.length); b.write(t, 4); d.copy(b, 8); b.writeUInt32BE(crc(b.subarray(4, 8 + d.length)), 8 + d.length); return b; };
-  const ih = Buffer.alloc(13); ih.writeUInt32BE(n); ih.writeUInt32BE(n, 4); ih[8] = 8; ih[9] = 2;
-  const row = Buffer.concat([Buffer.from([0]), Buffer.concat(Array(n).fill(Buffer.from(rgb)))]);
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ih), chunk("IDAT", deflateSync(Buffer.concat(Array(n).fill(row)))), chunk("IEND", Buffer.alloc(0))]);
-}
-const RED = png(64, [200, 40, 40]);
 
 const types = { html: "text/html; charset=utf-8", js: "text/javascript", css: "text/css", json: "application/json", svg: "image/svg+xml", png: "image/png", woff2: "font/woff2" };
 const server = createServer(async (req, res) => {
@@ -65,10 +55,11 @@ const server = createServer(async (req, res) => {
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-async function fakePictures(ctx) {
-  await ctx.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => r.abort());
-  await ctx.route(/^https:\/\/avatars\.githubusercontent\.com\//, (r) => r.fulfill({ status: 200, contentType: "image/png", headers: { "access-control-allow-origin": "*" }, body: RED }));
-  await ctx.route(/^https:\/\/pbs\.twimg\.com\//, (r) => r.fulfill({ status: 404, body: "" }));
+// a card asks for nothing but its own site's files: anything else is
+// stopped, and named at the end
+const outside = new Set();
+async function shut(ctx) {
+  await ctx.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => { outside.add(r.request().url()); return r.abort(); });
 }
 
 // a card found by a name in Chinese: the first whose name the finder
@@ -105,9 +96,27 @@ async function lit(page, name) {
     return n / (p.length / 4);
   }, [a, b]);
 }
+// how light the search's glass shows at its brightest, as a share of the
+// colour it is drawn in: 1 when nothing lies over it
+async function glass(page) {
+  const b64 = (await page.locator(".dk-find svg").screenshot()).toString("base64");
+  return page.evaluate(async (b64) => {
+    const im = new Image();
+    im.src = "data:image/png;base64," + b64;
+    await im.decode();
+    const cv = document.createElement("canvas");
+    cv.width = im.width; cv.height = im.height;
+    const x = cv.getContext("2d");
+    x.drawImage(im, 0, 0);
+    const d = x.getImageData(0, 0, im.width, im.height).data;
+    let top = 0;
+    for (let i = 0; i < d.length; i += 4) top = Math.max(top, d[i + 1]);
+    return top / Number(getComputedStyle(document.querySelector(".dk-find svg")).stroke.match(/\d+/g)[1]);
+  }, b64);
+}
 // how light the middle of the screen is, 0 to 255, on the card's face in
 // the hand and in the deal's shot alike; and its glare, the share of a
-// wider middle lit over 120 (the night card's own gold feather stays
+// wider middle lit over 120 (the night card's own gold medal stays
 // under it face on; a glare's veil over its dark sky doesn't)
 async function tone(page) {
   const b64 = (await page.screenshot()).toString("base64");
@@ -205,7 +214,7 @@ for (const [ename, engine] of engines) {
         const name = `${ename}-${width}-${lang}${motion === "reduce" ? "-still" : ""}`;
         runs++;
         const ctx = await browser.newContext({ viewport: { width, height: width > 600 ? 820 : 844 }, locale: lang, deviceScaleFactor: 2, reducedMotion: motion, hasTouch: width < 600, isMobile: width < 600 && ename === "chromium" });
-        await fakePictures(ctx);
+        await shut(ctx);
         const page = await ctx.newPage();
         const errors = [];
         page.on("pageerror", (e) => errors.push(String(e)));
@@ -220,6 +229,8 @@ for (const [ename, engine] of engines) {
           // the first card is up, and the cards are drawn
           assert.deepEqual(await readOut(page), [no(list[0]), list[0].name]);
           await settle(page);
+          const g = await glass(page);
+          assert.ok(g > 0.85, `the search's glass is covered: ${g.toFixed(2)} of its colour`);
           const l0 = await lit(page, `${name}-book`);
           const seen = [l0];
           assert.ok(l0 > 0.04, `the deck isn't drawn: ${l0}`);
@@ -371,7 +382,7 @@ for (const [ename, engine] of engines) {
     const name = `${ename}-${width}@${dpr}-read-card-sharp`;
     runs++;
     const ctx = await browser.newContext({ viewport: { width, height }, locale: "en", deviceScaleFactor: dpr, hasTouch: width < 600, isMobile: width < 600 && ename === "chromium" });
-    await fakePictures(ctx);
+    await shut(ctx);
     const page = await ctx.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
@@ -393,7 +404,10 @@ for (const [ename, engine] of engines) {
           const e = (a, b) => Math.hypot(c[a][0] - c[b][0], c[a][1] - c[b][1]);
           return { w: Math.round(Math.max(e(0, 1), e(2, 3), (Math.max(e(0, 2), e(1, 3)) * d.CW) / d.CH)), tex: shown && b ? b.w : 0 };
         };
-        const r = await page.waitForFunction((src) => { const r = eval("(" + src + ")")(); return r.tex >= Math.min(r.w, 2048) && r; }, read.toString(), { timeout: 30000, polling: 200 }).then((h) => h.jsonValue(), async () => ({ ...(await page.evaluate((src) => eval("(" + src + ")")(), read.toString())), late: true }));
+        // asked again from here: the page's policy lets no eval run later on,
+        // so a drawing not ready at the first look was called one never made
+        let r = await page.evaluate(read);
+        for (const end = Date.now() + 30000; r.tex < Math.min(r.w, 2048) && !r.late; r = { ...(await page.evaluate(read)), late: Date.now() > end }) await page.waitForTimeout(200);
         got.push(`${m} ${r.tex}/${r.w}`);
         assert.ok(!r.late, `${m}: the card read shows ${r.w}px wide, drawn ${r.tex ? r.tex + "px wide" : "from the atlas"}`);
       }
@@ -413,7 +427,7 @@ for (const [ename, engine] of engines) {
     const name = `${ename}-${width}-no-crossing`;
     runs++;
     const ctx = await browser.newContext({ viewport: { width, height: width > 600 ? 820 : 844 }, locale: "en", deviceScaleFactor: 1 });
-    await fakePictures(ctx);
+    await shut(ctx);
     const page = await ctx.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
@@ -495,7 +509,7 @@ for (const [ename, engine] of engines) {
     const name = `${ename}-1920-${m}-turned`, most = m === "sky" ? 0.25 : 0.01;
     runs++;
     const ctx = await browser.newContext({ viewport: { width: 1920, height: 960 }, locale: "zh-CN", deviceScaleFactor: 1 });
-    await fakePictures(ctx);
+    await shut(ctx);
     const page = await ctx.newPage();
     try {
       await page.goto(`${base}/cards?lang=zh`, { waitUntil: "load" });
@@ -578,12 +592,13 @@ for (const [ename, engine] of engines) {
   // held, alone over one bright colour, and turned by a drag until it is
   // narrowest (edge on), the ends of each of its rows are its side (the
   // rest, in perspective, a sliver of a face), and they are dark and have
-  // no gold in them
+  // no gold in them but the face's own gold line, where a row ends on it at
+  // the top and bottom (3% to 4% of them; a gold side is half)
   {
     const name = `${ename}-black-side`;
     runs++;
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, deviceScaleFactor: 1 });
-    await fakePictures(ctx);
+    await shut(ctx);
     const page = await ctx.newPage();
     try {
       await page.goto(`${base}/cards?lang=en`, { waitUntil: "load" });
@@ -646,7 +661,7 @@ for (const [ename, engine] of engines) {
       await page.mouse.up();
       assert.ok(m.cols < 120, `the card never turned edge on: ${m.cols} columns wide at best`);
       assert.ok(m.n > 1500, `the card's side isn't drawn: ${m.n} px`);
-      assert.ok(m.gold / m.n < 0.03, `the night card's side is gold: ${m.gold} of its ${m.n} px`);
+      assert.ok(m.gold / m.n < 0.1, `the night card's side is gold: ${m.gold} of its ${m.n} px`);
       console.log(`ok ${name} (${m.cols} px wide, ${m.gold} of ${m.n} px gold, brightest ${m.light})`);
     } catch (e) {
       fails++;
@@ -662,7 +677,7 @@ for (const [ename, engine] of engines) {
     const name = `${ename}-${width}-pile-layers`;
     runs++;
     const ctx = await browser.newContext({ viewport: { width, height: width > 600 ? 820 : 844 }, deviceScaleFactor: 2 });
-    await fakePictures(ctx);
+    await shut(ctx);
     const page = await ctx.newPage();
     try {
       await page.goto(`${base}/cards?lang=en`, { waitUntil: "load" });
@@ -733,7 +748,7 @@ for (const [ename, engine] of engines) {
     const name = `${ename}-${width}-deal${motion === "reduce" ? "-still" : ""}`, H = width > 600 ? 820 : 844;
     runs++;
     const ctx = await browser.newContext({ viewport: { width, height: H }, locale: "en", deviceScaleFactor: 2, reducedMotion: motion });
-    await fakePictures(ctx);
+    await shut(ctx);
     const page = await ctx.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
@@ -966,7 +981,7 @@ for (const [ename, engine] of engines) {
       glare.push(got.glare);
       console.log(`  ${name}: face ${shotTone.toFixed(1)} in the shot, ${handTone.toFixed(1)} in the hand; glare ${glare.map((g) => g.toFixed(3))}, ${hand.glare.toFixed(3)} in the hand`);
       // close up, the key light's glare isn't a veil on its face (not a
-      // quarter round: there the night card's feather faces the key light and
+      // quarter round: there the night card's medal faces the key light and
       // is lit full, paint as bright as any glare)
       assert.ok(Math.max(...glare) < 0.05, `the key light's glare sits on the card's face: ${glare.map((g) => g.toFixed(3))} at the stop and in the shot`);
       // nor its lacquer's mirror of the room a milky veil over the black:
@@ -1001,7 +1016,7 @@ for (const [ename, engine] of engines) {
   runs++;
   const browser = await chromium.launch({ args: ["--disable-webgl", "--disable-3d-apis"] });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 } });
-  await fakePictures(ctx);
+  await shut(ctx);
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
@@ -1023,5 +1038,6 @@ for (const [ename, engine] of engines) {
 }
 
 server.close();
+if (outside.size) { fails++; runs++; console.log(`FAIL asked outside: ${[...outside].slice(0, 5).join(" ")}`); }
 console.log(`${runs - fails}/${runs} ok`);
 process.exit(fails ? 1 : 0);

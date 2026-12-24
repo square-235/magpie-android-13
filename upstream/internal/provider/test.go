@@ -183,7 +183,16 @@ func (p Provider) test(ctx context.Context) []Result {
 	if p.DecideOnly() {
 		return p.testDecide(ctx)
 	}
-	_, listErr := p.Fetch(ctx)
+	lctx := ctx
+	if by, ok := ctx.Deadline(); ok && len(p.KeysOn()) > 1 {
+		// each of its keys is asked for its list, which can take all the
+		// time there is: half of it is the question's (#9997, 50 keys at
+		// one NVIDIA: "no answer in 0s")
+		c, cancel := context.WithTimeout(ctx, time.Until(by)/2)
+		defer cancel()
+		lctx = c
+	}
+	_, listErr := p.Fetch(lctx)
 	if client := testClient(ctx); client != "" {
 		// the one endpoint that agent's requests go to
 		proto := clientProto(client, p.Speaks())
@@ -337,6 +346,9 @@ func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, b
 		// /embeddings or /rerank (heatonz on Discord: a relay serving
 		// only those detected nothing, asked on /chat/completions; #10274:
 		// a Responses-only custom provider uses its Responses base)
+		if q.DashScopeEmbeds(model) {
+			return q.tinyDashScopeEmbed(model) // as the gateway asks it
+		}
 		if base := q.OpenAIBase(); base != "" {
 			return tinyRetrieval(base, kind, model)
 		}
@@ -2045,6 +2057,12 @@ func apiError(b []byte, fallback string) string {
 		if m := cmp.Or(v.Message, v.Msg); m != "" {
 			return m
 		}
+	}
+	// Google's OpenAI-compatible endpoint wraps its error in a list
+	// ([{"error":{…}}]), which was shown as the raw JSON
+	var list []json.RawMessage
+	if json.Unmarshal(b, &list) == nil && len(list) == 1 && bytes.HasPrefix(bytes.TrimSpace(list[0]), []byte("{")) {
+		return apiError(list[0], fallback)
 	}
 	// a web page in place of the API's answer is said for what it is, and
 	// an HTTP error with an empty body as refused with no details (a bare

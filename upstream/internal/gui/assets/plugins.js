@@ -827,8 +827,13 @@
       seen.add(name);
     }
   }
+  // The community's own says so by itself; another by its name says where it
+  // is from.
   function showSource(box, l) {
-    if (sameNames.has(listingName(l))) box.append(el("div", "pm-source", l.github?.repo || l.package));
+    if (l.community || !sameNames.has(listingName(l))) return;
+    const src = el("div", "pm-source", l.github?.repo || l.package);
+    src.title = src.textContent;
+    box.append(src);
   }
 
   // who it is from, under its name: magpie's community, its author, or
@@ -847,7 +852,7 @@
     if (l.github) {
       const u = el("span", "pm-chip warn");
       u.append(el("span", "dot"), el("span", "", t("Unreviewed")));
-      u.title = t("repositories their authors tagged {topic} — nobody has reviewed them; read the code before you install one", { topic });
+      u.title = t("repositories their authors tagged {topic} — magpie doesn't review them; read the code before you install one", { topic });
       by.append(u);
     }
     return by;

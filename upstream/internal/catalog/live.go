@@ -477,6 +477,9 @@ func Unique(ms []Model) []Model {
 		if k.Prefers == "" {
 			k.Prefers = m.Prefers
 		}
+		if k.Ends == "" {
+			k.Ends = m.Ends
+		}
 		if k.ImageInput == nil && m.ImageInput != nil {
 			k.ImageInput, k.Images = m.ImageInput, m.Images
 		}
@@ -547,6 +550,28 @@ func LiveSince(provider, model string) (since time.Time, ok bool) {
 		return t, true
 	}
 	return f.Fetched, true
+}
+
+// LiveEnds is the last day (2006-01-02) the provider's fetched list gives
+// model (Model.Ends), "" when it says none.
+func LiveEnds(provider, model string) string {
+	f, err := readLive(provider)
+	if err != nil {
+		return ""
+	}
+	for i := range f.Models {
+		if f.Models[i].ID == model {
+			return f.Models[i].Ends
+		}
+	}
+	return ""
+}
+
+// LiveListedSince is whether the provider's list was fetched after t and
+// has model.
+func LiveListedSince(provider, model string, t time.Time) bool {
+	f, err := readLive(provider)
+	return err == nil && f.Fetched.After(t) && slices.ContainsFunc(f.Models, func(m Model) bool { return m.ID == model })
 }
 
 // LiveNewest is when the newest model in provider's list was first in it
@@ -892,6 +917,9 @@ func listURLs(base string, anthropic bool) []string {
 		}
 		urls = append(urls, u)
 	}
+	if anthropic && listsUnderV1(base) {
+		add(base + "/v1/models")
+	}
 	add(base + "/models")
 	if anthropic || !Versioned(base) {
 		add(base + "/v1/models")
@@ -908,6 +936,46 @@ func listURLs(base string, anthropic bool) []string {
 		}
 	}
 	return urls
+}
+
+// messagesListUnderV1 are the hosts whose Messages API keeps its model
+// list at the base's /v1/models and has nothing at its /models. Each was
+// asked without a key on 2026-12-23: /models answered 404, as a path made
+// up under it did, and /v1/models 200 or 401. OpenCode's docs give
+// https://opencode.ai/inference/go/v1/models, and Anthropic's
+// https://api.anthropic.com/v1/models.
+var messagesListUnderV1 = map[string]bool{
+	"ai-gateway.vercel.sh":          true,
+	"api-maas.teleai.com.cn":        true,
+	"api.aiand.com":                 true,
+	"api.anthropic.com":             true,
+	"api.commandcode.ai":            true,
+	"api.fireworks.ai":              true,
+	"api.kimi.ai":                   true,
+	"api.kimi.com":                  true,
+	"api.minimax.io":                true,
+	"api.minimaxi.com":              true,
+	"api.stepfun.ai":                true,
+	"api.stepfun.com":               true,
+	"api.x.ai":                      true,
+	"cf.api.fan":                    true,
+	"opencode.ai":                   true,
+	"openrouter.ai":                 true,
+	"tokenhub-intl.tencentmaas.com": true,
+	"tokenhub.tencentmaas.com":      true,
+}
+
+// listsUnderV1 reports whether an Anthropic base's list is asked at its
+// /v1/models first (messagesListUnderV1). OpenCode Go's was asked at
+// …/anthropic/models first and answered 404 on every fetch, six hours
+// apart, before the list beside it answered (jinpwng on X, #11236). Every
+// other base is asked at /models first, as before: a relay answering both
+// may list less at one than at the other, and which of the two a provider
+// has saved is not to change under it. A base with a version in it says
+// itself where its list is.
+func listsUnderV1(base string) bool {
+	u, err := url.Parse(base)
+	return err == nil && messagesListUnderV1[strings.ToLower(u.Hostname())] && !Versioned(base)
 }
 
 // RelayOpenAIList is the model list of a relay that serves OpenAI's API
@@ -1160,7 +1228,7 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		}
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, false, "", &ListError{URL: url, Status: res.StatusCode, StatusText: res.Status, Msg: errorMessage(b)}
+		return nil, false, "", listRefused(ctx, url, res, b)
 	}
 	var v struct {
 		Data    []liveModel `json:"data"`
@@ -1401,6 +1469,7 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			m.Images = *input
 		}
 		m.Tiers = tiersOf(r.Tiers)
+		m.Ends = endsOn(r.ShutdownDate)
 		var pr *Price
 		if len(r.Price) > 0 && json.Unmarshal(r.Price, &pr) == nil && pr != nil && pr.sane() {
 			m.Price = pr
@@ -1492,6 +1561,18 @@ func (m *liveModalities) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// endsOn is the day a list's shutdown_date gives (2027-01-06, or a time on
+// it), "" for null, none or anything that is no date: a day that can't be
+// read is not known, never past.
+func endsOn(v any) string {
+	s, _ := v.(string)
+	day, _, _ := strings.Cut(strings.TrimSpace(s), "T")
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return ""
+	}
+	return day
+}
+
 type liveModel struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
@@ -1507,6 +1588,9 @@ type liveModel struct {
 	// what Volcengine Ark's list says a model is for: "LLM",
 	// "VideoGeneration", "ImageGeneration"…
 	Domain string `json:"domain"`
+	// the day the vendor stops serving the model, or null (OpenAI's); any,
+	// as an odd value mustn't lose the whole list
+	ShutdownDate any `json:"shutdown_date"`
 	// the paths the model is served on, where the vendor says: Command
 	// Code's Claude models on /messages alone, its open ones on
 	// /chat/completions and /responses
@@ -1840,7 +1924,7 @@ func Decorate(live []Model, known []Model) []Model {
 		}
 		out = append(out, m)
 	}
-	fillNames(out, fallback, false)
+	fillNames(nil, out, fallback, false)
 	return out
 }
 

@@ -485,9 +485,15 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		var in struct {
 			Lang  string
 			Items []library.TranslateItem
+			// Installed: they are the installed skills' (skillAbouts)
+			Installed bool
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 1<<20)).Decode(&in); err != nil {
 			fail(rw, err)
+			return
+		}
+		if in.Installed {
+			writeJSON(rw, skillAbouts(r.Context(), in.Lang, in.Items))
 			return
 		}
 		if translateOff() {
@@ -497,11 +503,13 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		}
 		if translateAsks() {
 			// not asked yet: shown as written, and the page asks whether
-			// to translate them with the model it would be (none: nothing
-			// to ask)
-			out := map[string]any{"texts": make([]string, len(in.Items))}
-			if m, _ := translateAuto(); m != "" {
-				out["ask"] = map[string]string{"model": m}
+			// to translate them with the model it would be (none, or every
+			// one already in the page's language: nothing to ask)
+			out := map[string]any{"texts": make([]string, len(in.Items)), "unanswered": true}
+			if slices.ContainsFunc(in.Items, func(it library.TranslateItem) bool { return library.NeedsTranslation(in.Lang, it.Text) }) {
+				if m, _ := translateAuto(); m != "" {
+					out["ask"] = map[string]string{"model": m}
+				}
 			}
 			writeJSON(rw, out)
 			return
@@ -1339,6 +1347,8 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			// a new one for it alone (instructions/import)
 			Set    string `json:"set"`
 			NewSet string `json:"newSet"`
+			// a tool's default argument (servers/tool-default)
+			Tool, Arg, Value string
 			library.InstructionsChange
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -1395,6 +1405,10 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		case "servers/tools":
 			// the tools its agents leave out (nf1qaz2w on Discord)
 			res, err = library.ServerTools(in.Name, in.Names)
+		case "servers/tool-default":
+			// what one of its tools is given for an argument a call
+			// leaves out (rigentei on X); Value is JSON, "" for nothing
+			res, err = library.ServerToolDefault(in.Name, in.Tool, in.Arg, in.Value)
 		case "servers/plugin-on":
 			// a plugin's tools off for every agent, or on again, from its
 			// row on the Plugins page (Name is the plugin's)

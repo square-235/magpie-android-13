@@ -68,10 +68,13 @@ type Comment struct {
 	ID     string `json:"id"`
 	Author string `json:"author"`
 	// Agent, for a comment an agent wrote: who (claude, codex, …)
-	Agent  string     `json:"agent,omitempty"`
-	Text   string     `json:"text"`
-	At     time.Time  `json:"at"`
-	Edited *time.Time `json:"edited,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	// Visitor, for one written on the artifact's link: the name its writer
+	// typed there, which proves nothing (visitors.go)
+	Visitor string     `json:"visitor,omitempty"`
+	Text    string     `json:"text"`
+	At      time.Time  `json:"at"`
+	Edited  *time.Time `json:"edited,omitempty"`
 	// Images are comment-image IDs stored under <artifact>/comment-images/
 	Images []string `json:"images,omitempty"`
 	// Sent: the comment was sent to an agent
@@ -81,12 +84,37 @@ type Comment struct {
 // Run is an agent at work on a thread's request.
 type Run struct {
 	Agent string `json:"agent"`
-	// State is working, done or failed
+	// State is waiting, working, done or failed
 	State string    `json:"state"`
 	Error string    `json:"error,omitempty"`
 	At    time.Time `json:"at"`
 	// Version is the version the run published, when it did
 	Version int `json:"version,omitempty"`
+	// By is the magpie that has it, while it hasn't ended (atwork.go)
+	By string `json:"by,omitempty"`
+}
+
+// unended is whether r still waits for its agent, or for its answer.
+func (r *Run) unended() bool {
+	return r != nil && (r.State == "waiting" || r.State == "working")
+}
+
+// now is r, thread tid's, with one whose magpie is gone ended.
+func (r *Run) now(id, tid string) *Run {
+	if !r.lost(id, tid) {
+		return r
+	}
+	return &Run{Agent: r.Agent, State: "failed", Error: QuitEarly, At: r.At}
+}
+
+// shown is r as a reader gets it: which process has it is the store's own.
+func (r *Run) shown() *Run {
+	if r == nil || r.By == "" {
+		return r
+	}
+	s := *r
+	s.By = ""
+	return &s
 }
 
 // Thread is a comment and its replies, at one spot on the page.
@@ -106,6 +134,9 @@ type Thread struct {
 	Resolved bool      `json:"resolved,omitempty"`
 	Comments []Comment `json:"comments"`
 	Run      *Run      `json:"run,omitempty"`
+	// Link is the shared link the thread was started on, by its id; ""
+	// for one of the viewer's own
+	Link string `json:"link,omitempty"`
 }
 
 // ListedThread is a thread as the viewer's list has it, for the version
@@ -117,6 +148,10 @@ type ListedThread struct {
 	// newest when that one is unknown or gone
 	Here bool `json:"here"`
 	Home int  `json:"home"`
+	// OnLink is whether the link a visitor's thread is on is still up
+	OnLink bool `json:"onLink,omitempty"`
+	// Draft is what an agent made of a visitor's thread, until it is used
+	Draft *Draft `json:"draft,omitempty"`
 }
 
 // ListThreads is ts as the viewer lists them on version n of a. A
@@ -316,6 +351,9 @@ func readThreads(id string) ([]Thread, error) {
 		// unknown, not empty: a write over it would lose every thread
 		return nil, fmt.Errorf("%s: %w", commentsPath(id), err)
 	}
+	for i, t := range f.Threads {
+		f.Threads[i].Run = t.Run.now(id, t.ID)
+	}
 	return f.Threads, nil
 }
 
@@ -337,7 +375,11 @@ func writeThreads(id string, ts []Thread) error {
 
 // Threads is the artifact's threads, the oldest first.
 func Threads(id string) ([]Thread, error) {
-	return readThreads(id)
+	ts, err := readThreads(id)
+	for i := range ts {
+		ts[i].Run = ts[i].Run.shown()
+	}
+	return ts, err
 }
 
 // CommentsStamp moves whenever the artifact's comments are written, by
@@ -620,6 +662,9 @@ func SetRun(id, tid string, r *Run) error {
 		if i < 0 {
 			return nil, notFound("thread")
 		}
+		if r.unended() {
+			r.By = me()
+		}
 		ts[i].Run = r
 		return ts, nil
 	})
@@ -635,6 +680,7 @@ func GetThread(id, tid string) (Thread, error) {
 	if i < 0 {
 		return Thread{}, notFound("thread")
 	}
+	ts[i].Run = ts[i].Run.shown()
 	return ts[i], nil
 }
 
