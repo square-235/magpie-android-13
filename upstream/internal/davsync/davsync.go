@@ -37,6 +37,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/backup"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
@@ -97,6 +98,10 @@ type Config struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	// S3 and WebDAV alone: the User-Agent every request goes with, for a
+	// server that takes a key only from the app it was made for
+	// (useragent.go); none is Go's own, as ever
+	UserAgent string `json:"userAgent,omitempty"`
 	// Container is a container's address as the Azure portal gives it,
 	// a SAS token after it or not, which Configure and PreviewWith read
 	// into URL, Endpoint and Password (ParseAzureContainer): never saved.
@@ -172,6 +177,9 @@ type Config struct {
 	// here, a key is never taken out and each file is copied aside first
 	// (library.PutAgentFiles).
 	AgentFiles bool `json:"agentFiles,omitempty"`
+	// Pages is whether the Artifacts pages go too, with every version
+	// (pages.go): off unless the user turns it on.
+	Pages bool `json:"artifacts,omitempty"`
 	// ProviderSettingsHere keeps each provider's settings on this
 	// computer, so only the list and the keys sync (provider.WithoutSettings;
 	// StudyingPython on X: "只希望同步供应商的key和列表，不希望同步供应商设置"):
@@ -228,18 +236,19 @@ type Server struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	UserAgent string `json:"userAgent,omitempty"`
 	Branch    string `json:"branch,omitempty"`
 	GitName   string `json:"gitName,omitempty"`
 	GitEmail  string `json:"gitEmail,omitempty"`
 }
 
 func (c Config) where() Server {
-	return Server{URL: c.URL, User: c.User, Password: c.Password, Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, Branch: c.Branch,
+	return Server{URL: c.URL, User: c.User, Password: c.Password, Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, UserAgent: c.UserAgent, Branch: c.Branch,
 		GitName: c.GitName, GitEmail: c.GitEmail}
 }
 
 func (s Server) config() Config {
-	return Config{URL: s.URL, User: s.User, Password: s.Password, Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch,
+	return Config{URL: s.URL, User: s.User, Password: s.Password, Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, UserAgent: s.UserAgent, Branch: s.Branch,
 		GitName: s.GitName, GitEmail: s.GitEmail}
 }
 
@@ -343,6 +352,11 @@ type state struct {
 	// Agents is this computer's agents as put, and the others' brought in
 	// (agents.go)
 	Agents *agentsState `json:"agents,omitempty"`
+	// Locals is the plugins added from a folder or a file as put, and the
+	// other computers' brought in (locals.go)
+	Locals *localsState `json:"locals,omitempty"`
+	// Pages is this computer's Artifacts pages as put (pages.go)
+	Pages *pagesState `json:"pages,omitempty"`
 	// Undo is the file the last Restore kept this computer's setup in, from
 	// just before it: Undo brings it back
 	Undo string `json:"undo,omitempty"`
@@ -553,6 +567,7 @@ func Configure(c Config) error {
 	}
 	c.URL, c.User = strings.TrimSpace(c.URL), strings.TrimSpace(c.User)
 	c.Endpoint, c.Region = strings.TrimSpace(c.Endpoint), strings.TrimSpace(c.Region)
+	c.UserAgent = strings.Trim(c.UserAgent, " ")
 	c.Branch = strings.TrimSpace(c.Branch)
 	c.GitName, c.GitEmail = strings.TrimSpace(c.GitName), strings.TrimSpace(c.GitEmail)
 	if c.GitName == DefaultCommitName && c.GitEmail == DefaultCommitEmail {
@@ -563,6 +578,9 @@ func Configure(c Config) error {
 			c.Endpoint = ""
 		}
 		c.Region, c.PathStyle = "", false
+		if c.Kind() != "WebDAV" {
+			c.UserAgent = ""
+		}
 	}
 	if c.Azure() { // a SAS token or key, no user; a SAS URL is its token
 		c.User, c.Password = "", azureToken(c.Password)
@@ -784,11 +802,16 @@ func Off() error {
 			os.Remove(path(cacheName))
 		} else {
 			st.Error, st.Notice, st.Undo, st.Usage, st.Applied, st.Agents = "", nil, "", nil, nil, nil
+			st.Pages = st.Pages.off()
 			saveState(st)
 		}
 		usage.DropAllShared()          // the others' usage came by sync: it goes with it (#542)
 		library.SetElsewhere(nil, nil) // and so did the others' agents (agents.go)
-		defer filememo.Forget()        // read again, where a request holds it
+		// the pages that came stay: they are this computer's as well
+		if _, _, err := artifact.CarryPages(false); err != nil {
+			log.Printf("davsync: %v", err)
+		}
+		defer filememo.Forget() // read again, where a request holds it
 		if err := os.Remove(path("sync.json")); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -814,6 +837,7 @@ type View struct {
 	AccountKey bool   `json:"accountKey,omitempty"`
 	Region     string `json:"region,omitempty"`
 	PathStyle  bool   `json:"pathStyle,omitempty"`
+	UserAgent  string `json:"userAgent,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 	// GitName and GitEmail are who GitHub sync commits as, none for
 	// CommitDefault (Config.GitName)
@@ -846,11 +870,17 @@ type View struct {
 	// ProviderSettingsHere is whether the providers' settings stay on
 	// this computer (Config.ProviderSettingsHere)
 	ProviderSettingsHere bool `json:"providerSettingsHere,omitempty"`
+	// Pages is whether the Artifacts pages go (Config.Pages), and PagesSaid
+	// what is said of them
+	Pages     bool   `json:"artifacts,omitempty"`
+	PagesSaid *Pages `json:"artifactsSaid,omitempty"`
 	// UsageError is why usage couldn't be shared the last time it was tried
-	UsageError string    `json:"usageError,omitempty"`
-	Last       time.Time `json:"last,omitzero"`
-	Error      string    `json:"error,omitempty"`
-	Notice     *Notice   `json:"notice,omitempty"`
+	UsageError string `json:"usageError,omitempty"`
+	// Plugins is what is said of the plugins added from a folder or a file
+	Plugins *LocalPlugins `json:"plugins,omitempty"`
+	Last    time.Time     `json:"last,omitzero"`
+	Error   string        `json:"error,omitempty"`
+	Notice  *Notice       `json:"notice,omitempty"`
 	// Other is the other kind's server, kept for moving back to: not
 	// synced to
 	Other   *OtherView           `json:"other,omitempty"`
@@ -900,6 +930,7 @@ type OtherView struct {
 	AccountKey  bool   `json:"accountKey,omitempty"`
 	Region      string `json:"region,omitempty"`
 	PathStyle   bool   `json:"pathStyle,omitempty"`
+	UserAgent   string `json:"userAgent,omitempty"`
 	Branch      string `json:"branch,omitempty"`
 	GitName     string `json:"gitName,omitempty"`
 	GitEmail    string `json:"gitEmail,omitempty"`
@@ -923,7 +954,7 @@ func Status() View {
 		Keys: c.Keys, Agents: c.Agents, Library: c.library(), Memory: c.memoryOn(), Error: st.Error, Notice: st.Notice,
 		Skills: yes(c.Skills), MCP: yes(c.MCP),
 		Providers: c.syncs("providers"), Settings: c.syncs("settings"), Profiles: c.syncs("profiles"),
-		Kind: strings.ToLower(c.Kind()), Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, Branch: c.Branch,
+		Kind: strings.ToLower(c.Kind()), Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, UserAgent: c.UserAgent, Branch: c.Branch,
 		GitName: c.GitName, GitEmail: c.GitEmail, CommitDefault: commitDefault,
 		Auto: int(c.auto() / time.Minute), FollowServer: c.FollowServer, Drive: GDriveAvailable(), Account: GDriveAccount(c.URL)}
 	if st.Key == stateKey(c) {
@@ -937,6 +968,12 @@ func Status() View {
 		}
 		if c.Usage && st.Usage != nil {
 			v.UsageError = st.Usage.Error
+		}
+		if c.syncs("providers") && st.Locals != nil && !st.Locals.Say.none() {
+			v.Plugins = &st.Locals.Say
+		}
+		if c.Pages && st.Pages != nil && !st.Pages.Say.none() {
+			v.PagesSaid = &st.Pages.Say
 		}
 		if c.library() {
 			// one settled since (Update fetched the skill) isn't said
@@ -960,14 +997,14 @@ func Status() View {
 		}
 	}
 	v.Usage, v.SignIns, v.SignInsExcept, v.ProviderSettingsHere = c.Usage, c.SignIns, c.SignInsExcept, c.ProviderSettingsHere
-	v.AgentFiles, v.SignInsPark = c.AgentFiles, c.SignIns && c.SignInsPark
+	v.AgentFiles, v.Pages, v.SignInsPark = c.AgentFiles, c.Pages, c.SignIns && c.SignInsPark
 	if c.Agents {
 		v.Own = ownFields(st)
 	}
 	v.Container, v.AccountKey = c.azureView()
 	if o := c.Other; o != nil {
 		v.Other = &OtherView{Kind: strings.ToLower(o.config().Kind()), URL: o.URL, User: o.User, PasswordSet: o.Password != "",
-			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, Branch: o.Branch, GitName: o.GitName, GitEmail: o.GitEmail}
+			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, UserAgent: o.UserAgent, Branch: o.Branch, GitName: o.GitName, GitEmail: o.GitEmail}
 		v.Other.Container, v.Other.AccountKey = o.config().azureView()
 	}
 	for kind, s := range c.Servers {
@@ -975,7 +1012,7 @@ func Status() View {
 			v.Servers = map[string]OtherView{}
 		}
 		ov := OtherView{Kind: kind, URL: s.URL, User: s.User, PasswordSet: s.Password != "",
-			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch, GitName: s.GitName, GitEmail: s.GitEmail}
+			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, UserAgent: s.UserAgent, Branch: s.Branch, GitName: s.GitName, GitEmail: s.GitEmail}
 		ov.Container, ov.AccountKey = s.config().azureView()
 		v.Servers[kind] = ov
 	}
@@ -1187,6 +1224,8 @@ func syncRun(ctx context.Context, force bool, expect, take string) (*provider.Si
 		st.Last = time.Now()
 		shareUsage(ctx, c, &st, force)
 		shareAgents(ctx, c, &st, force)
+		shareLocals(ctx, c, &st, force)
+		sharePages(ctx, c, &st, force)
 	}
 	saveState(st)
 	return took, err
@@ -1418,12 +1457,12 @@ func syncedProviders(ps []provider.Provider) []provider.Provider {
 }
 
 // syncedGroups is gs as they are compared and uploaded: this computer's
-// own Routing-stage pin (First) and local reroute stamp (RoutedAt), kept
-// by Mirror and never synced, left out.
+// own Routing-stage pin (First) and local reroute stamps (RoutedAt,
+// BehindAt), kept by Mirror and never synced, left out.
 func syncedGroups(gs []provider.Group) []provider.Group {
 	gs = slices.Clone(gs)
 	for i := range gs {
-		gs[i].First, gs[i].RoutedAt = "", time.Time{}
+		gs[i].First, gs[i].RoutedAt, gs[i].BehindAt = "", time.Time{}, nil
 	}
 	return gs
 }
