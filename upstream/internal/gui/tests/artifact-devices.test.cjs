@@ -3,7 +3,8 @@
 // is not trusted. A device is asked for once however often the page names
 // it; the pill shows what the frame holds, whatever the page says it uses;
 // a device taken back reloads the page at any address; and an allowed
-// clipboard is read when the viewer clicks, not while they are elsewhere.
+// clipboard is read when the viewer clicks, not while they are elsewhere,
+// through desktop's clipboard as through paste.
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -11,6 +12,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { overSockets } = require("./artifact-streams.cjs");
 
 const dir = path.resolve(__dirname, "../../artifact");
 const runtime = fs.readFileSync(path.join(dir, "runtime.js"), "utf8").replace(/\n+$/, "");
@@ -47,26 +49,54 @@ claude.use("paste").then((p) => {
 });
 </script></body></html>`;
 
+// the same with desktop's clipboard, which it writes too
+const DESK = `<!doctype html><html><head><title>Desk</title></head><body><button id="read">Read</button><button id="write">Write</button><script>
+window.said = [];
+window.addEventListener("message", (e) => { if (e.source === parent && e.data && e.data.magpie) said.push(e.data); });
+window.tell = (m) => parent.postMessage(Object.assign({ magpie: "artifact-shell" }, m), "*");
+claude.use("desktop").then((d) => {
+  const say = (p) => p.then((v) => "ok " + v, (e) => "error " + e.code);
+  for (const [id, call] of [["read", () => d.clipboard.readText()], ["write", () => d.clipboard.writeText("clicked")]])
+    document.getElementById(id).onclick = () => { window[id + "Said"] = undefined; say(call()).then((s) => { window[id + "Said"] = s; }); };
+  const own = OWN.map((m) => say(d.clipboard[m]("own")));
+  Promise.all(own).then((all) => console.log("opened " + all.join(", ")));
+});
+</script></body></html>`;
+
 const launch = (engine) => (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
 const ASK = ".pop.save.in";
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   // open serves the page and opens its viewer at hash, with the grants
   // the viewer gave before
-  const open = async (t, grants, hash = "", bare = false) => {
+  const open = async (t, grants, hash = "", bare = false, desk = null, kept = ID) => {
     const server = http.createServer((req, res) => {
       const url = new URL(req.url, "http://x"), origin = "http://" + req.headers.host;
       if (req.method === "GET" && url.pathname === `/a/${ID}/`) {
         if (req.headers["sec-fetch-dest"] === "document") {
-          const { html, nonce } = shellPage({ api: `/a/${ID}/_api`, token: "stok", id: ID, title: "Devices", src: `/a/${ID}/`, version: 1, origin, lang: "en" });
+          const { html, nonce } = shellPage({ api: `/a/${ID}/_api`, token: "stok", id: ID, kept, title: "Devices", src: `/a/${ID}/`, version: 1, origin, lang: "en" });
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": shellCSP(nonce), "Cache-Control": "no-store" });
           return res.end(html);
         }
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": PAGE_CSP, "Access-Control-Allow-Origin": "*" });
         if (bare) return res.end("<!doctype html><title>Devices</title><p>Nothing said");
-        return res.end(served(PAGE, { id: ID, api: `/a/${ID}/_api`, token: "ptok", viewer: { id: "u_me" }, version: 1, home: `/a/${ID}/`, origin, contract: "0.2.110", caps: { camera: {}, microphone: {}, geolocation: {}, paste: {} } }));
+        const caps = desk ? { desktop: {} } : { camera: {}, microphone: {}, geolocation: {}, paste: {} };
+        return res.end(served(desk ? DESK.replace("OWN", JSON.stringify(desk.own)) : PAGE, { id: ID, api: `/a/${ID}/_api`, token: "ptok", viewer: { id: "u_me" }, version: 1, home: `/a/${ID}/`, origin, contract: "0.2.110", caps }));
       }
-      if (req.method === "GET" && url.pathname === `/a/${ID}/_api/shell`) {
+      if (desk && req.method === "POST" && url.pathname === `/a/${ID}/_api/desktop`) {
+        let body = "";
+        req.on("data", (d) => { body += d; });
+        return req.on("end", () => {
+          const b = JSON.parse(body);
+          let value = true;
+          if (b.module === "permissions") value = { tier: desk.tier };
+          if (b.ask === "on") value = "ask";
+          if (b.module === "clipboard") { desk.calls.push([b.method, ...b.args].join(" ")); if (b.method === "readText") value = "copied"; }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, value }));
+        });
+      }
+      if (req.method === "GET" && [`/a/${ID}/_api/shell`, `/a/${ID}/_api/desktop/events`].includes(url.pathname)) {
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
         return res.write("retry: 2000\n\n");
       }
@@ -79,6 +109,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       }
       res.writeHead(404); res.end();
     });
+    overSockets(server);
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
     const browser = await launch(engine);
     t.after(async () => { await browser.close(); server.closeAllConnections(); server.close(); });
@@ -115,6 +146,32 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.click(ASK + " .btn:not(.primary)");
     await answered(frame, 7);
     assert.equal(await page.evaluate((id) => localStorage.getItem("magpie.artifact." + id + ".dev:camera"), ID), "denied");
+  });
+
+  // Sync gave the page's address to another one: what the viewer answered for
+  // the page that was there is still in the browser, and none of it counts
+  test(`the page that came to an address has none of the answers for the one before (${engine})`, async (t) => {
+    const KEPT = ID + "~m1", old = { "dev:camera": "granted", "dev:microphone": "granted", paste: "denied", files: "granted", comments: "granted", dictation: "granted", call: "granted", "mcp:github": "granted", agent: "codex", theme: "dark" };
+    const { page, frame } = await open(t, old, "", true, null, KEPT);
+    assert.doesNotMatch((await page.getAttribute("#page", "allow")) || "", /camera|microphone/, "the frame holds a device");
+    assert.equal(await page.locator(".hw-pill").count(), 0);
+    await frame.evaluate(() => {
+      window.said = [];
+      addEventListener("message", (e) => { if (e.source === parent && e.data && e.data.magpie) said.push(e.data); });
+      window.tell = (m) => parent.postMessage(Object.assign({ magpie: "artifact-shell" }, m), "*");
+      tell({ type: "hello", devices: ["camera", "microphone"] });
+    });
+    const hi = await (await frame.waitForFunction(() => said.find((m) => m.type === "hi"))).jsonValue();
+    const { devices, mcp, ...rest } = hi.grants;
+    assert.deepEqual([...new Set(Object.values(devices).concat(Object.values(rest)))], ["prompt"], JSON.stringify(hi.grants));
+    assert.deepEqual(mcp, {});
+    // it is asked for its own, and that answer is kept apart
+    await frame.evaluate(() => tell({ type: "dev-ask", req: 9, devices: ["camera"] }));
+    await page.waitForSelector(ASK + " .btn:not(.primary):not([disabled])");
+    await page.click(ASK + " .btn:not(.primary)");
+    await answered(frame, 9);
+    const keys = await page.evaluate(() => Object.fromEntries(Object.entries(localStorage).filter(([k]) => k.startsWith("magpie.artifact."))));
+    assert.deepEqual(keys, { ...Object.fromEntries(Object.entries(old).map(([k, v]) => [`magpie.artifact.${ID}.${k}`, v])), [`magpie.artifact.${KEPT}.dev:camera`]: "denied" });
   });
 
   test(`a question closed without an answer ends the page's list (${engine})`, async (t) => {
@@ -170,5 +227,54 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.frameLocator("#page").locator("#read").click();
     await frame.waitForFunction(() => window.clicked !== undefined);
     assert.equal(await frame.evaluate(() => window.clicked), "copied");
+  });
+
+  // click presses the page's button and gives what the page was told
+  const click = async (page, frame, id) => {
+    await page.frameLocator("#page").locator("#" + id).click();
+    return () => frame.waitForFunction((k) => window[k], id + "Said").then((h) => h.jsonValue());
+  };
+
+  for (const [tier, grants] of [["default", {}], ["app", { paste: "granted" }]]) {
+    test(`desktop's clipboard is the page's on a click only, at the ${tier} tier (${engine})`, async (t) => {
+      const desk = { tier, own: ["writeText", "readText", "clear", "readImage"], calls: [] };
+      const { page, frame, opened } = await open(t, grants, "", false, desk);
+      assert.equal(opened, "error EPERM, error EPERM, error EPERM, error EPERM", "a page used the clipboard with no click");
+      assert.deepEqual(desk.calls, []);
+      assert.equal(await (await click(page, frame, "write"))(), "ok true");
+      assert.equal(await (await click(page, frame, "read"))(), tier === "app" ? "ok copied" : "error EPERM");
+      assert.deepEqual(desk.calls, tier === "app" ? ["writeText clicked", "readText"] : ["writeText clicked"]);
+      assert.equal(await page.locator(ASK).count(), 0);
+    });
+  }
+
+  test(`the App tier doesn't say yes to reading the clipboard (${engine})`, async (t) => {
+    const desk = { tier: "app", own: [], calls: [] };
+    const { page, frame } = await open(t, {}, "", false, desk);
+    const answer = async (which) => {
+      const said = await click(page, frame, "read");
+      await page.waitForSelector(ASK + " .ask");
+      assert.match(await page.textContent(ASK + " .ask"), /read your clipboard/);
+      assert.deepEqual(desk.calls, [], "read before the viewer answered");
+      await page.click(ASK + " .btn" + which + ":not([disabled])");
+      return said();
+    };
+    assert.equal(await answer(":not(.primary)"), "error EPERM");
+    assert.equal(await (await click(page, frame, "read"))(), "error EPERM", "asked again after a no");
+    assert.deepEqual(desk.calls, []);
+    // the no is there to take back, though the page never named paste
+    await frame.evaluate(() => tell({ type: "perms", req: 9, serves: { desktop: true } }));
+    const row = page.locator(".perms .perm", { hasText: "Clipboard" });
+    await row.locator("button:not([disabled])", { hasText: /^Ask$/ }).click();
+    await page.click(".perms > .acts .btn");
+    await page.waitForSelector(".perms", { state: "detached" });
+    assert.equal(await answer(".primary"), "ok copied");
+    assert.deepEqual(desk.calls, ["readText"]);
+  });
+
+  test(`Full reaches the clipboard at any time (${engine})`, async (t) => {
+    const desk = { tier: "full", own: ["writeText", "readText"], calls: [] };
+    const { opened } = await open(t, {}, "", false, desk);
+    assert.equal(opened, "ok true, ok copied");
   });
 }

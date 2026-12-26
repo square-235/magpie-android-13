@@ -29,7 +29,9 @@ import (
 //     names for an empty list);
 //   - POST /api/artifacts/delete {"id"} deletes one;
 //   - POST /api/artifacts/share {"id"} shares one, answering {"url"};
-//   - POST /api/artifacts/unshare {"id"} takes its shared link down.
+//   - POST /api/artifacts/unshare {"id"} takes its shared link down;
+//   - POST /api/artifacts/lan {"id", "on"} shares one on the local network
+//     or stops that, and says how it stands.
 
 // recentMax is the most ?recent= lists.
 const recentMax = 20
@@ -63,11 +65,14 @@ type artifactJSON struct {
 	// shows; "" when it isn't shared
 	Shared        string `json:"shared,omitempty"`
 	SharedVersion int    `json:"sharedVersion,omitempty"`
-	DBDocs        int64  `json:"dbDocs,omitempty"`
-	DBBytes       int64  `json:"dbBytes,omitempty"`
-	AssetFiles    int    `json:"assetFiles,omitempty"`
-	AssetBytes    int64  `json:"assetBytes,omitempty"`
-	TotalBytes    int64  `json:"totalBytes,omitempty"`
+	// LAN: it is shared on the local network
+	LAN bool `json:"lan,omitempty"`
+
+	DBDocs     int64 `json:"dbDocs,omitempty"`
+	DBBytes    int64 `json:"dbBytes,omitempty"`
+	AssetFiles int   `json:"assetFiles,omitempty"`
+	AssetBytes int64 `json:"assetBytes,omitempty"`
+	TotalBytes int64 `json:"totalBytes,omitempty"`
 }
 
 func oneArtifactJSON(a *artifact.Artifact, nameOf func(string) string) artifactJSON {
@@ -94,6 +99,9 @@ func oneArtifactJSON(a *artifact.Artifact, nameOf func(string) string) artifactJ
 	}
 	if sh, err := artifact.Shared(a.ID); err == nil && sh != nil {
 		j.Shared, j.SharedVersion = sh.URL, sh.Version
+	}
+	if l, err := artifact.LANShared(a.ID); err == nil && l != nil {
+		j.LAN = true
 	}
 	if st, err := artifact.StorageStats(a.ID); err == nil {
 		j.DBDocs, j.DBBytes = st.DBDocs, st.DBBytes
@@ -319,6 +327,31 @@ func artifactRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(rw, map[string]bool{"unshared": true})
 	})
+	// its link on the local network: how it stands, or, with "on", shared
+	// or not from now on
+	mux.HandleFunc("POST /api/artifacts/lan", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ID string
+			On *bool
+		}
+		err := json.NewDecoder(r.Body).Decode(&in)
+		if err == nil && in.On != nil {
+			if *in.On {
+				err = artifact.ShareLAN(in.ID)
+			} else {
+				err = artifact.UnshareLAN(in.ID)
+			}
+		}
+		var st artifact.LANState
+		if err == nil {
+			st, err = artifact.LANStateOf(r.Context(), in.ID)
+		}
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, st)
+	})
 	mux.HandleFunc("POST /api/artifacts/new", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Type        string `json:"type"`
@@ -350,7 +383,7 @@ func artifactRoutes(mux *http.ServeMux) {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, map[string]any{"artifact": oneArtifactJSON(a, func(id string) string { return id })})
+		writeJSON(rw, map[string]any{"artifact": oneArtifactJSON(a, func(id string) string { return id }), "codeStayed": artifact.CodeStayed(a.Latest())})
 	})
 	mux.HandleFunc("POST /api/artifacts/share-site", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -370,7 +403,7 @@ func artifactRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/artifacts/share-access", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			ID          string `json:"id"`
-			Action      string `json:"action"` // "get" | "set" | "invite_link"
+			Action      string `json:"action"` // "get" | "set" | "invite_link" | "revoke_link" | "decide"
 			Access      string `json:"access"`
 			DefaultRole string `json:"defaultRole"`
 			InviteEmail string `json:"inviteEmail"`
@@ -378,6 +411,9 @@ func artifactRoutes(mux *http.ServeMux) {
 			Remove      string `json:"remove"`
 			MaxUses     int    `json:"maxUses"`
 			TTLHours    int    `json:"ttlHours"`
+			LinkID      string `json:"linkId"`
+			RequestID   string `json:"requestId"`
+			Decision    string `json:"decision"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -411,8 +447,30 @@ func artifactRoutes(mux *http.ServeMux) {
 				return
 			}
 			writeJSON(rw, link)
+		case "revoke_link":
+			if err := artifact.RevokeShareInviteLink(r.Context(), in.ID, in.LinkID); err != nil {
+				fail(rw, err)
+				return
+			}
+			st, err := artifact.GetShareAccess(r.Context(), in.ID)
+			if err != nil {
+				writeJSON(rw, map[string]bool{"deleted": true})
+				return
+			}
+			writeJSON(rw, st)
+		case "decide":
+			if err := artifact.DecideShareRequest(r.Context(), in.ID, in.RequestID, in.Decision, in.InviteRole); err != nil {
+				fail(rw, err)
+				return
+			}
+			st, err := artifact.GetShareAccess(r.Context(), in.ID)
+			if err != nil {
+				writeJSON(rw, map[string]bool{"ok": true})
+				return
+			}
+			writeJSON(rw, st)
 		default:
-			fail(rw, errors.New("action must be get, set, or invite_link"))
+			fail(rw, errors.New("action must be get, set, invite_link, revoke_link, or decide"))
 		}
 	})
 }

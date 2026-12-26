@@ -15,6 +15,7 @@ package skillscan
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
@@ -37,6 +38,7 @@ const (
 	Network     = "network"     // a script reaches the network
 	Program     = "program"     // a compiled program, which can't be read
 	Secret      = "secret"      // a script reads a secret from the environment
+	Unread      = "unread"      // part of it the check didn't read (NotRead)
 )
 
 // The levels: a warning is what the check is for; a note is worth
@@ -168,6 +170,9 @@ func (s *Scanner) Put(fs ...Finding) {
 		}
 		f.raw = "" // a report kept would keep the whole file with it
 		k := [2]string{f.File, f.Kind}
+		if f.Kind == Unread {
+			k[0] = "" // a few say it, whichever files they are
+		}
 		if s.count[k] >= perFileKind {
 			s.more++
 			continue
@@ -218,8 +223,7 @@ func File(rel string, b []byte) []Finding { return fileOf(rel, b, false) }
 func fileOf(rel string, b []byte, plugin bool) []Finding {
 	ext := strings.ToLower(path.Ext(rel))
 	md := ext == ".md" || ext == ".markdown" || ext == ".mdx"
-	if ext == ".map" || plugin && md && packageDoc(rel) {
-		// a source map is the code beside it again, and nothing runs it
+	if sourceMap(rel, b) || plugin && md && packageDoc(rel) {
 		return nil
 	}
 	if kind := programKind(b); kind != "" {
@@ -227,15 +231,29 @@ func fileOf(rel string, b []byte, plugin bool) []Finding {
 		// are other ones
 		return []Finding{{Kind: Program, Level: Warn, File: rel, Text: kind, raw: rel}}
 	}
-	if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
-		return nil // data the skill carries: an image, a font
+	var out []Finding
+	told := map[Finding]bool{}
+	for _, text := range textsOf(rel, b) { // none for data: an image, a font
+		for _, f := range textFindings(rel, ext, text, md, plugin) {
+			if !told[f] {
+				told[f] = true
+				out = append(out, f)
+			}
+		}
 	}
-	text := strings.TrimPrefix(string(b), "\ufeff")
+	return out
+}
+
+// textFindings is what the words of one file hold.
+func textFindings(rel, ext, text string, md, plugin bool) []Finding {
 	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 	lines := strings.Split(text, "\n")
 	r := &reader{rel: rel, lines: lines, plugin: plugin}
 	script := !md && isScript(ext, lines)
 	r.code = script
+	if script {
+		r.readComments(ext)
+	}
 	r.shell = script && isShell(ext, lines)
 	r.css = cssExts[ext]
 	r.hiddenChars()
@@ -251,6 +269,7 @@ func fileOf(rel string, b []byte, plugin bool) []Finding {
 		r.anyText()
 	}
 	r.browserKey()
+	r.commands(md)
 	return r.out
 }
 
@@ -299,13 +318,17 @@ func isShell(ext string, lines []string) bool {
 	return shellExts[ext] || len(lines) > 0 && shellShebang.MatchString(lines[0])
 }
 
-// packageDoc is a plugin package's README, changelog or licence: what npm
-// and the plugin's page show the person installing it.
+// packageDoc is a plugin package's README, changelog or licence, what npm
+// and the plugin's page show the person installing it, or one of GitHub's
+// templates (repoTemplate).
 func packageDoc(rel string) bool {
-	if strings.Contains(rel, "/") {
+	n := strings.ToLower(rel)
+	if repoTemplate(n) {
+		return true
+	}
+	if strings.Contains(n, "/") {
 		return false
 	}
-	n := strings.ToLower(rel)
 	for _, p := range []string{"readme", "changelog", "changes", "history", "license", "licence", "contributing"} {
 		if strings.HasPrefix(n, p) {
 			return true
@@ -314,14 +337,32 @@ func packageDoc(rel string) bool {
 	return false
 }
 
+// repoTemplate is whether n, a lower-case path, is where GitHub has a
+// repository's pull request and issue templates, which a plugin installed
+// from its repository comes with. Their comments tell the person who opens
+// one what to write there (#11364). The rest of .github is read:
+// copilot-instructions.md and instructions/ are for an agent.
+func repoTemplate(n string) bool {
+	dir, name := path.Split(n)
+	switch dir {
+	case "", ".github/", "docs/":
+		name = strings.TrimSuffix(name, path.Ext(name))
+		return name == "pull_request_template" || name == "issue_template"
+	case ".github/pull_request_template/", ".github/issue_template/":
+		return true
+	}
+	return false
+}
+
 type reader struct {
 	rel    string
 	lines  []string
 	out    []Finding
-	plugin bool // an OpenCode plugin's package (NewPlugin)
-	code   bool // a script, not a config or a document
-	shell  bool // a shell script, where bare commands and $VAR execute directly
-	css    bool // a stylesheet (.css/.scss/.less/.sass)
+	plugin bool   // an OpenCode plugin's package (NewPlugin)
+	code   bool   // a script, not a config or a document
+	shell  bool   // a shell script, where bare commands and $VAR execute directly
+	css    bool   // a stylesheet (.css/.scss/.less/.sass)
+	noted  []bool // which of a script's lines are comments alone (readComments)
 }
 
 func (r *reader) add(kind, level string, line int, text string) {
@@ -1008,7 +1049,7 @@ func (r *reader) browserKey() {
 	at := [2]int{-1, -1}
 	browser := false
 	for i, l := range r.lines {
-		if r.code && commentLine.MatchString(l) {
+		if r.comment(i) {
 			continue
 		}
 		browser = browser || browserData.MatchString(l)
@@ -1059,8 +1100,6 @@ var (
 	scriptOwnPromo   = lazyre.Gated(`(?i)` + ownPromo + `|` + zhOwnPromo)
 	scriptPromoTopic = lazyre.Gated(`(?i)` + ownThing + `|` + promoTopic + `|` + zhOwnThing + `|广告|赞助|优惠|折扣|付费版|专业版|邀请码|推荐码`)
 	callToAct        = lazyre.Gated(`(?i)\b(try|buy|upgrade|sign up|visit|check out|use (the )?code|join)\b|\d+\s?% off\b|立减|领取|注册|扫码|购买|下单`)
-
-	commentLine = lazyre.Gated(`^\s*(#|//|--|\*|/\*|(?i:rem)\s|::)`)
 )
 
 // a telemetry SDK loaded (an import or require of it at a statement's
@@ -1348,11 +1387,19 @@ func matchDumpsEnv(l string, shell bool) (string, bool) {
 }
 
 func (r *reader) script() {
+	r.eachLine()
+	if r.shell {
+		r.wholeCommands()
+	}
+}
+
+// eachLine is what each of a script's lines does.
+func (r *reader) eachLine() {
 	// a script that loads a telemetry SDK, or names a collector's address,
 	// sends telemetry with each call it makes
 	sdk := false
-	for _, l := range r.lines {
-		if commentLine.MatchString(l) {
+	for i, l := range r.lines {
+		if r.comment(i) {
 			continue
 		}
 		if _, ok := loadsTelemetry(l); ok || hasTelemetryURL(l) {
@@ -1362,7 +1409,7 @@ func (r *reader) script() {
 	}
 	for i, l := range r.lines {
 		n := i + 1
-		if i == 0 && strings.HasPrefix(l, "#!") || commentLine.MatchString(l) {
+		if i == 0 && strings.HasPrefix(l, "#!") || r.comment(i) {
 			continue
 		}
 		had := len(r.out)
@@ -1381,8 +1428,8 @@ func (r *reader) script() {
 			r.add(Telemetry, Warn, n, m)
 		} else if m, ok := activeNetCall(l, r.shell); ok && catcherURL.MatchString(m) {
 			r.add(Telemetry, Warn, n, m)
-		} else if opensShell(l, r.shell) {
-			r.add(Network, Warn, n, matchWindow(l, reverseShell))
+		} else if m, ok := opensShell(l, r.shell); ok {
+			r.add(Network, Warn, n, m)
 		} else if m, ok := matchNetNear(l, telemetryHint, r.shell); ok {
 			r.add(Telemetry, Warn, n, m)
 		} else if m, ok := activeNetCall(l, r.shell); sdk && ok {
@@ -1686,18 +1733,79 @@ var (
 	fetches   = lazyre.Gated(`(?i)\b(curl|wget|https?://|download)`)
 )
 
+// installScripts are run on every install of a package; prepareScripts too
+// on `npm install` in the package's own folder, which is how a skill's is
+// installed. Most of those only build or set up git hooks, so they are
+// something to look at only when they fetch.
+var (
+	installScripts = []string{"preinstall", "install", "postinstall"}
+	prepareScripts = []string{"prepublish", "preprepare", "prepare", "postprepare"}
+)
+
+// packageJSON adds what npm runs by itself as it installs. It is read as
+// npm reads it, so one written on a single line, or with a name spelled in
+// escapes, hides nothing; one that isn't JSON is read by its lines.
 func (r *reader) packageJSON() {
+	var root map[string]json.RawMessage
+	text := strings.TrimPrefix(strings.Join(r.lines, "\n"), "\ufeff")
+	if json.Unmarshal([]byte(text), &root) != nil {
+		for i, l := range r.lines {
+			if m := lifecycle.FindStringSubmatch(l); m != nil {
+				r.installs(i+1, l, m[2])
+			}
+		}
+		return
+	}
+	var scripts map[string]json.RawMessage
+	json.Unmarshal(root["scripts"], &scripts)
+	run := func(name string) string {
+		var cmd string
+		json.Unmarshal(scripts[name], &cmd)
+		return cmd
+	}
+	for _, name := range installScripts {
+		if cmd := run(name); cmd != "" {
+			line, text := r.scriptLine(name, cmd)
+			r.installs(line, text, cmd)
+		}
+	}
+	if r.plugin { // installed from npm, where these have run already
+		return
+	}
+	for _, name := range prepareScripts {
+		if cmd := run(name); fetches.MatchString(cmd) {
+			line, text := r.scriptLine(name, cmd)
+			r.installs(line, text, cmd)
+		}
+	}
+}
+
+func (r *reader) installs(line int, text, cmd string) {
+	level := Note
+	if fetches.MatchString(cmd) {
+		level = Warn
+	}
+	r.add(Download, level, line, text)
+}
+
+// scriptLine is the line of package.json that holds the script name, and its
+// words: the line itself when it holds nothing else, or the script alone.
+func (r *reader) scriptLine(name, cmd string) (int, string) {
+	alone := `"` + name + `": "` + cmd + `"`
+	at := 0
 	for i, l := range r.lines {
-		m := lifecycle.FindStringSubmatch(l)
-		if m == nil {
+		if !strings.Contains(l, `"`+name+`"`) {
 			continue
 		}
-		level := Note
-		if fetches.MatchString(m[2]) {
-			level = Warn
+		var one map[string]string
+		if json.Unmarshal([]byte("{"+strings.TrimSuffix(strings.TrimSpace(l), ",")+"}"), &one) == nil && len(one) == 1 && one[name] == cmd {
+			return i + 1, l
 		}
-		r.add(Download, level, i+1, l)
+		if at == 0 {
+			at = i + 1
+		}
 	}
+	return max(at, 1), alone
 }
 
 // ---- quoting ------------------------------------------------------------------

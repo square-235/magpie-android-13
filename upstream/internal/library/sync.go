@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/mcpauth"
 	"github.com/yetone/magpie/internal/settings"
@@ -33,8 +34,10 @@ type Result struct {
 	// Gone are, for an update of skills, the ones their sources no longer
 	// have: removed there, not failed (skill_gone.go)
 	Gone []string `json:"gone,omitempty"`
-	// Warned are, for an update of skills, the ones not updated, or not
-	// added, for the warnings that would bring (skill_update_check.go)
+	// Warned are, for an update of skills or plugins, the ones not updated,
+	// or not added, for the warnings that would bring
+	// (skill_update_check.go, plugin_update_check.go), and for an install
+	// the ones with warnings nobody was shown (install_check.go)
 	Warned []HeldUpdate `json:"warned,omitempty"`
 	// Unimported are, for skills, servers or hooks brought in together,
 	// the ones that couldn't be (What is skill:<name>, mcp:<name> or
@@ -314,26 +317,55 @@ func syncSteps(all, gone []*Target, b *backups, res *Result) []func(*Library) {
 	return append(steps, func(l *Library) { l.syncProjectsWith(res, all, true) }, func(l *Library) { l.writeSubagentFiles() })
 }
 
-// Sync writes the library into the agents again: after an agent is
-// installed, or a profile brings another library in. magpie does one at
-// every start, and the Library page waits on the lock for each read and
-// change: held for the whole sync, through every agent's skills, the
-// first operations after opening magpie took seconds (#1624, Hipple).
-// It lets go after each agent's part, for whatever waits to go first.
-// resyncs are the syncs resync started that haven't ended: a test waits
-// them out before its folder and environment go, or one still writing
-// into .config/magpie fails its TempDir's removal (#9117)
+// resyncs are the syncs resync started that haven't ended: a command
+// waits them out before it ends (Settled), and a test before its folder
+// and environment go, or one still writing into .config/magpie fails its
+// TempDir's removal (#9117)
 var resyncs sync.WaitGroup
+
+// resyncFailed is what the last sync resync started couldn't do in the
+// agents' own plugin systems, for Settled to say.
+var (
+	resyncMu     sync.Mutex
+	resyncFailed []Problem
+)
 
 // resync syncs in the background, after what why names
 func resync(why string) {
 	resyncs.Add(1)
 	go func() {
 		defer resyncs.Done()
-		if _, err := Sync(); err != nil {
+		res, err := Sync()
+		var failed []Problem
+		if err != nil {
 			log.Printf("library: syncing after %s: %v", why, err)
+			failed = []Problem{{Agent: "library", What: "sync", Error: err.Error()}}
+		} else {
+			for _, p := range Failed(res.Problems) {
+				if p.What == "plugins" || strings.HasPrefix(p.What, "plugin:") {
+					failed = append(failed, p)
+				}
+			}
 		}
+		resyncMu.Lock()
+		resyncFailed = failed
+		resyncMu.Unlock()
 	}()
+}
+
+// Settled waits for the syncs a change left running, and says what they
+// couldn't install in an agent's own plugin system or take out of it. A
+// command that does its work and ends is to wait for it: ended before,
+// `magpie library plugin rm` left the plugin in Claude Code's and Codex's
+// plugins until the next sync, for the commands that take it out ran
+// behind it and went with it (ylorn on Discord).
+func Settled() []Problem {
+	resyncs.Wait()
+	resyncMu.Lock()
+	defer resyncMu.Unlock()
+	failed := resyncFailed
+	resyncFailed = nil
+	return failed
 }
 
 // KeyHereChanged gives what the Library wrote with the gateway's key the
@@ -349,6 +381,12 @@ func KeyHereChanged() error {
 	return err
 }
 
+// Sync writes the library into the agents again: after an agent is
+// installed, or a profile brings another library in. magpie does one at
+// every start, and the Library page waits on the lock for each read and
+// change: held for the whole sync, through every agent's skills, the
+// first operations after opening magpie took seconds (#1624, Hipple).
+// It lets go after each agent's part, for whatever waits to go first.
 func Sync() (*Result, error) {
 	// a plugin's tools, a server of their own (plugin_tools.go)
 	if _, err := adoptPluginTools(); err != nil {
@@ -437,6 +475,13 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 	if len(a.MCP) == 0 && len(a.ToolRules) == 0 && (t.Gone || !slices.ContainsFunc(l.MCP, func(s *Server) bool { return slices.Contains(s.Agents, id) && t.MCP.takes(s) })) {
 		return
 	}
+	if gateway.KeyHere() {
+		// one an older magpie, or the agent, wrote with the key in it as
+		// anyone's to read
+		for _, p := range t.MCP.files() {
+			edit.KeepKeyed(p)
+		}
+	}
 	how := toolsOffOf(t)
 	toolsOff := map[string][]string{}  // what magpie's in each entry's list now
 	startup := map[string]timesWrote{} // the timeouts magpie's in each entry now
@@ -497,7 +542,17 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 			mine = append(mine, name)
 			toolsOff[name] = a.ToolsOff[name]
 			startup[name] = wroteOf(a.Startup, a.Calls, name)
-		} else if had, ok := t.MCP.decode(name, e); ok && e != nil {
+			continue
+		}
+		s, as := l.server(name), name
+		if to := l.renamed[name]; s == nil && to != "" {
+			s, as = l.server(to), to
+		}
+		if s == nil && name == HubEntry {
+			s = l.hubServerFor(t)
+		}
+		a.keepOwn(t.MCP, s, as, e, wroteOf(a.Startup, a.Calls, name), a.ToolsOff[name])
+		if had, ok := t.MCP.decode(name, e); ok && e != nil {
 			res.dropped = append(res.dropped, had)
 		}
 	}
@@ -516,7 +571,9 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 			if e, ok := entries[s.Name]; !ok || t.MCP.foreign(e) != nil || l.sharerWrote(t, s.Name) {
 				continue
 			}
-			write("mcp:"+s.Name, func() error { return t.MCP.del(s.Name) })
+			if write("mcp:"+s.Name, func() error { return t.MCP.del(s.Name) }) {
+				a.keepOwn(t.MCP, s, s.Name, entries[s.Name], timesWrote{}, nil)
+			}
 		}
 	}
 	given := []*Server{}
@@ -574,6 +631,12 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 			res.fail(id, "mcp:"+s.Name, err)
 			continue
 		}
+		// one written there anew gets back what its user had added to it
+		// before it was taken out
+		from := old
+		if from == nil {
+			from = ownBack(a.Own[s.Name])
+		}
 		// the tools turned off, in the list its entry has of them
 		var off *toolsEdit
 		prev := a.ToolsOff[s.Name]
@@ -588,7 +651,7 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 		}
 		offMine := prev
 		if how == toolsInEntry {
-			e, m, err := entryToolsEdit(t.MCP, old, prev, s.DisabledTools)
+			e, m, err := entryToolsEdit(t.MCP, from, prev, s.DisabledTools)
 			if err != nil {
 				res.fail(id, "mcp:"+s.Name, err)
 			}
@@ -602,16 +665,17 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 				continue
 			}
 		}
-		if write("mcp:"+s.Name, func() error { return t.MCP.putEntry(s, off.apply(t.MCP.merged(s, old))) }) {
+		if write("mcp:"+s.Name, func() error { return t.MCP.putEntry(s, off.apply(t.MCP.merged(s, from))) }) {
 			mine = append(mine, s.Name)
 			toolsOff[s.Name] = offMine
-			startup[s.Name] = t.MCP.written(s, old)
+			startup[s.Name] = t.MCP.written(s, from)
 		} else if old != nil {
 			toolsOff[s.Name] = prev // the entry is as it was
 			startup[s.Name] = wroteOf(a.Startup, a.Calls, s.Name)
 		}
 	}
 	a.MCP = mine
+	a.dropOwn(l, mine)
 	for k := range startup {
 		if !slices.Contains(mine, k) {
 			delete(startup, k)
@@ -761,6 +825,9 @@ type ServerView struct {
 	// set them up while a Remote magpie's router is in the Library: the
 	// router gives its copy of them (deadOwn), and its row says so
 	Dead []string `json:"dead,omitempty"`
+	// Past are the agents given it that reach it with no magpie between
+	// them: its tools' defaults aren't filled in for those (reachesItself)
+	Past []string `json:"past,omitempty"`
 }
 
 // SkillView is a library skill as the page shows it.
@@ -927,6 +994,12 @@ type View struct {
 	CheckDue bool `json:"checkDue,omitempty"`
 	// PluginCheckDue is CheckDue for the Claude plugins (plugin_check.go)
 	PluginCheckDue bool `json:"pluginCheckDue,omitempty"`
+	// IconsDue is set while a server's website is being asked for its icon
+	// (AskIcons): the page reads itself again to show it
+	IconsDue bool `json:"iconsDue,omitempty"`
+	// iconHosts are the hosts whose websites' icons the servers show, or
+	// would (siteHost)
+	iconHosts []string
 	// Partial is a glance (Glance): FoundSkills and each skill's Behind
 	// aren't read yet
 	Partial bool `json:"partial,omitempty"`
@@ -1181,6 +1254,10 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 		return m
 	}
 	bridged := slices.ContainsFunc(l.MCP, func(s *Server) bool { return s.Bridge != "" })
+	onHub := map[string]bool{}
+	for _, a := range v.Agents {
+		onHub[a.ID] = l.MCPHub && a.Hub == "on"
+	}
 	for _, s := range l.MCP {
 		// one on no agent yet has none, not null, for the page to look in
 		if s.Agents == nil {
@@ -1188,7 +1265,7 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 			c.Agents = []string{}
 			s = &c
 		}
-		sv := ServerView{Server: s, Icon: serverIcon(l, s), Problems: of("mcp:" + s.Name)}
+		sv := ServerView{Server: s, Icon: v.iconOf(l, s), Problems: of("mcp:" + s.Name)}
 		if r := ownRoute(s); bridged && r != "" {
 			sv.Dead = gateway.OwnDeadTools(r)
 		}
@@ -1204,6 +1281,9 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 					}
 					sv.Problems[t.Agent.ID] = err.Error()
 				}
+				if reachesItself(s, t, onHub[t.Agent.ID], sv.SignIn != nil && sv.SignIn.SignedIn) {
+					sv.Past = append(sv.Past, t.Agent.ID)
+				}
 			}
 		}
 		v.Servers = append(v.Servers, sv)
@@ -1211,7 +1291,7 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 	if kind == readMCP {
 		v.FoundServers = foundServersOf(l, targets)
 		for i := range v.FoundServers {
-			v.FoundServers[i].Icon = serverIcon(l, v.FoundServers[i].Server)
+			v.FoundServers[i].Icon = v.iconOf(l, v.FoundServers[i].Server)
 		}
 		v.Projects = projectViews(l, problems)
 		v.Plugins = l.pluginsView()
@@ -1282,7 +1362,7 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 	}
 	v.FoundServers = foundServersOf(l, targets)
 	for i := range v.FoundServers {
-		v.FoundServers[i].Icon = serverIcon(l, v.FoundServers[i].Server)
+		v.FoundServers[i].Icon = v.iconOf(l, v.FoundServers[i].Server)
 	}
 	v.FoundHooks = foundHooksOf(l, targets)
 	v.NewSkills = newSkills(l)
@@ -1343,6 +1423,9 @@ func SaveServer(old string, s Server) (*Result, error) {
 			if s.DisabledTools == nil {
 				s.DisabledTools = l.MCP[i].DisabledTools
 			}
+			if s.ToolDefaults == nil {
+				s.ToolDefaults = l.MCP[i].ToolDefaults
+			}
 			// so do the accounts, which have calls of their own
 			if s.Accounts == nil && s.Account == "" {
 				s.Accounts, s.Account = l.MCP[i].Accounts, l.MCP[i].Account
@@ -1364,6 +1447,7 @@ func SaveServer(old string, s Server) (*Result, error) {
 			l.MCP = slices.Delete(l.MCP, i, i+1)
 			if old != s.Name {
 				l.renameProjectServers(old, s.Name)
+				l.renameOwn(old, s.Name)
 			}
 		}
 		if old == "" {

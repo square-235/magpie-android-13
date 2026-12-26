@@ -107,6 +107,25 @@ const (
 	CallerViaHeader   = "X-Magpie-Caller-Via"
 )
 
+// CallerElsewhereHeader, "1", tells a plugin's fetch that the agent the
+// request came from doesn't connect to magpie directly on this computer:
+// it is on another one, or came through a proxy. A folder or a system the
+// plugin reads here is then not the agent's. Left off for an agent here.
+// The plugin host takes it off whatever the plugin sends on, as it does
+// the ones above.
+const CallerElsewhereHeader = "X-Magpie-Caller-Elsewhere"
+
+// CallerAPIHeader tells a plugin's fetch the API the agent itself speaks to
+// magpie, a Protocol ("chat", "responses", "anthropic" or "gemini"): the
+// request a plugin gets is often Chat that magpie made of another API's. A
+// reply its vendor broke off can then end the way that agent takes it: one
+// that speaks Messages or Responses asks again by itself on an error in the
+// stream, where many Chat clients drop what was said (jjaychen1e,
+// plugins#2685). Always sent, so a plugin that finds none is run by another
+// host or an older magpie. The plugin host takes it off whatever the plugin
+// sends on, as it does the ones above.
+const CallerAPIHeader = "X-Magpie-Caller-Api"
+
 // warmPlugin starts p's plugin host and runs its account's loader, which
 // may renew the sign-in, under ctx and through the account's proxy: what
 // a plugin's first fetch waits for besides its vendor. A failure is left
@@ -385,6 +404,26 @@ var npmBase = map[string]string{
 // (SetModelID): what the plugin says of its model (its API, tiers, price)
 // holds under either.
 func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
+	if m, ok := pluginOwnModel(pp, id); ok {
+		return m, true
+	}
+	if len(sharedModelIDs()) == 0 {
+		return plugin.Model{}, false
+	}
+	if own := modelIDsOf(PluginID(pp.ID)).ownOf(id); own != id {
+		for _, m := range pp.Models {
+			if m.ID == own {
+				return m, true
+			}
+		}
+	}
+	return plugin.Model{}, false
+}
+
+// pluginOwnModel is pluginModel by the plugin's own id alone, not one the
+// user lists another of its models by: what a price is read by
+// (listPriceAs).
+func pluginOwnModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 	for _, m := range pp.Models {
 		if m.ID == id {
 			return m, true
@@ -396,16 +435,6 @@ func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 		for _, m := range pp.Models {
 			if m.ID == now {
 				m.ID, m.APIID = id, id
-				return m, true
-			}
-		}
-	}
-	if len(sharedModelIDs()) == 0 {
-		return plugin.Model{}, false
-	}
-	if own := modelIDsOf(PluginID(pp.ID)).ownOf(id); own != id {
-		for _, m := range pp.Models {
-			if m.ID == own {
 				return m, true
 			}
 		}
@@ -1247,6 +1276,9 @@ func init() {
 	// a models hook saying its account's sign-in expired marks it, as a
 	// built-in whose model list the vendor refused marked the account
 	plugin.OnSignIn(signInToldByHost)
+	// an account's usage read past whoever asked for it writes its plan
+	// in logins.json: a test's end waits for it (#10390)
+	plugin.OnSettle(func() { ReadsOutEnded(time.Minute) })
 }
 
 // signInToldByHost is what a plugin said, outside an answer, of its
@@ -1360,6 +1392,12 @@ var SendsThroughPlugin func(id string, req *http.Request) func(*http.Response, e
 
 func (p Provider) do(client *http.Client, req *http.Request) (*http.Response, error) {
 	if p.Account != nil && p.Account.transport != nil {
+		if StaysHere(req.Context(), p) {
+			if req.Body != nil {
+				req.Body.Close()
+			}
+			return localFolderReply(p, req), nil
+		}
 		if SendsThroughPlugin == nil {
 			return p.Account.transport(req)
 		}

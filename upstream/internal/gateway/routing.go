@@ -48,13 +48,14 @@ const usageHalfLife = time.Hour
 var routed = struct {
 	sync.Mutex
 	used     map[string]tokenUse // candidate restKey → tokens it served
+	calls    map[string]tokenUse // candidate restKey → media requests it answered (servedMedia)
 	failures map[string]int      // candidate restKey → failures since it last answered
 	slow     map[string]slowRun  // candidate restID → its slow starts since it last answered (restSlow)
 	// candidate restID → its overloads in a row since it last answered
 	// (restOverload)
 	overloads map[string]slowRun
 	answered  map[string]time.Time // provider ID → when one of its candidates last answered (answeringLately)
-}{used: map[string]tokenUse{}, failures: map[string]int{}, slow: map[string]slowRun{}, overloads: map[string]slowRun{}, answered: map[string]time.Time{}}
+}{used: map[string]tokenUse{}, calls: map[string]tokenUse{}, failures: map[string]int{}, slow: map[string]slowRun{}, overloads: map[string]slowRun{}, answered: map[string]time.Time{}}
 
 // slowRun is a model's slow starts in a row on one account or key, and
 // when the last of them was.
@@ -86,7 +87,23 @@ func served(rest, key string, tokens int) {
 	delete(routed.failures, rest)
 	routed.Unlock()
 	clearRest(key)
+	xaiServed(rest)
 	probeAnswered(key)
+}
+
+// servedMedia counts a media request (an image, a video, speech, a
+// transcription, an embedding, a rerank, a realtime call) c answered, for
+// Least used first to spread them by: they are charged by the picture,
+// the second or the character and tell no tokens, so a pool of them had
+// nothing to go by and its first took every request (cheez_ai on X). The
+// requests are kept apart from the tokens chats use (served): a key's
+// chats say nothing of how many pictures it drew. Only the order reads
+// it; limits, budgets and Usage read the usage log.
+func servedMedia(c candidate) {
+	now := time.Now()
+	routed.Lock()
+	routed.calls[c.restKey()] = tokenUse{routed.calls[c.restKey()].now(now) + 1, now}
+	routed.Unlock()
 }
 
 // servedCandidate records an answer and ends both the provider's rest and,
@@ -532,6 +549,15 @@ var (
 	// via provider upstream" (#3039, Welkon's relay), or OmniRoute's "All
 	// credentials for the requested model are cooling down"
 	modelCooling = lazyre.New(`(?i)credentials for (?:the requested )?model .{0,200}?cooling down`)
+	// poolSpent is a relay whose key router has no account left for the
+	// model, its allowance first among the reasons: a 503 "auth_unavailable:
+	// key-router: no primary or access account of user "XXX" is available
+	// for model gpt-6.2-sol (quota exhausted, cooling down or disabled)"
+	// (CyberCaius on Discord). Read as an outage, Codex was told to ask
+	// again, and did, for an allowance used up. It is the quota refusal its
+	// 429 would be (carriedStatus), and the model's alone. A pool with no
+	// account that says nothing of a quota stays an outage.
+	poolSpent = lazyre.New(`(?i)\bno (?:[^\n(]{0,200} )?accounts?\b[^\n(]{0,200}? available for model [^\s"(]{1,120} \([^)\n]{0,80}?\bquota exhausted`)
 	// clineFreeLimit: Cline's refusal of a free model whose day's allowance
 	// is used up, 429 "Daily free limit reached on model deepseek/deepseek-
 	// v4-flash. Try again in 23h 59m", as its own clients read it (cline/
@@ -663,7 +689,8 @@ const (
 	failLoop = "loop"
 	// failRestricted: the vendor restricted the account itself (WorkBuddy's
 	// 403 11140, "账号存在异常行为，已被限制使用", #1849) — the next is
-	// asked, and it rests restrictedRest, until the vendor lifts it
+	// asked, and it rests restrictedRest, until the vendor lifts it. A
+	// 403 that says the account is not active is read so (accountInactive)
 	failRestricted = "restricted"
 	// failCut: a plugin ended the turn on purpose — its upstream's stream
 	// died mid-call, and the tool call it was reading, written as text,
@@ -905,8 +932,16 @@ var pluginGloss = []byte("while the credits route takes the same sign-in, so the
 // object names for itself comes first (#4855: a plugin's in-stream frame
 // is the only place its runtime can say one); words streamStatus doesn't
 // know (its 502) keep the 200, and read as before; any other status is
-// the reply's own.
+// the reply's own, but for a relay's 5xx saying its accounts' allowance is
+// used up (poolSpent), which is a 429, and a 400 refusing the API key
+// (keyRefused), which is a 401.
 func carriedStatus(status int, body []byte) int {
+	if status >= 500 && poolSpent.Match(wordsOf(body)) {
+		return http.StatusTooManyRequests
+	}
+	if keyRefused(status, body) {
+		return http.StatusUnauthorized
+	}
 	if status < 200 || status >= 400 {
 		return status
 	}
@@ -933,7 +968,7 @@ func failureWords(status int, raw, body []byte) string {
 	if pluginHostNoRoom(status, raw) {
 		return failLocalCapacity
 	}
-	if status == http.StatusBadGateway && (proxyDown.Match(raw) || recordWords.Match(raw) || bodyHas(raw, closedUnsentWords) || bodyHas(raw, stalledWords) || bodyHas(raw, egress.HeldWords)) {
+	if status == http.StatusBadGateway && (proxyDown.Match(raw) || recordWords.Match(raw) || bodyHas(raw, closedUnsentWords) || bodyHas(raw, stalledWords) || bodyHas(raw, egress.HeldWords) || bodyHas(raw, visitorHeldWords)) {
 		// the proxy didn't take the connection, the network closed each new
 		// one before the request was sent (errClosedUnsent), or a box
 		// between mangled the TLS stream under it (recordWords): nothing
@@ -941,7 +976,8 @@ func failureWords(status int, raw, body []byte) string {
 		// it was. Read as the account's failure, it rested ChatGPT accounts
 		// whose window was full till the window renewed, days off, shown as
 		// "502 · 失败" (dealyang_ on X). A Claude request magpie held for
-		// its way out's region (egress.Hold) never left either
+		// its way out's region (egress.Hold) never left either, nor one of a
+		// visitor's comment held from a subscription (heldFromVisitors)
 		return failProxy
 	}
 	if _, ok := provider.Verification(raw); ok && (status == 401 || status == 403) {
@@ -1037,6 +1073,11 @@ func failureWords(status int, raw, body []byte) string {
 		return failQuota
 	case status == 429:
 		return failRate
+	case accountInactive(status, raw):
+		// the account's, not the request's, so a mate saying it too takes
+		// back no rest (forbiddenAlike). Read last: a body that also says
+		// its credit, quota or rate is that, as before
+		return failRestricted
 	}
 	return failOther
 }
@@ -1142,6 +1183,9 @@ func failureOf(c candidate, status int, body []byte) string {
 	}
 	if restrictedRefused(c.p, status, raw) {
 		return failRestricted
+	}
+	if wbQueued(c.p, status, raw) {
+		return failOther // the model's queue, not the account's limit
 	}
 	if dashScopeRate(c.p, status, raw) {
 		return failRate
@@ -1281,23 +1325,29 @@ func copilotBackoff(c candidate, now time.Time) (time.Duration, int) {
 // provider.WBRestrictedHint, ZCode's Start Plan 3012 as the ZCode
 // plugin puts it (provider.ZCodeRestrictedHint, plugins#348), and GitHub
 // turning a Copilot account away under its terms (provider.CopilotToSHint,
-// yidasanqian on X). magpie's own words, which no vendor says, so they
-// are read whoever answered.
+// yidasanqian on X), an account its vendor says it suspended
+// (provider.SuspendedHint), and xAI's denying one its chat endpoint
+// (provider.XAIDeniedHint). magpie's own words, which no vendor says, so
+// they are read whoever answered.
 func restrictedSaid(status int, body []byte) bool {
-	return status >= 400 && (bodyHas(body, provider.WBRestrictedHint) || bodyHas(body, provider.ZCodeRestrictedHint) || bodyHas(body, provider.CopilotToSHint))
+	return status >= 400 && (bodyHas(body, provider.WBRestrictedHint) || bodyHas(body, provider.ZCodeRestrictedHint) || bodyHas(body, provider.CopilotToSHint) ||
+		provider.SaysSuspended(body) || bodyHas(body, provider.XAIDeniedHint))
 }
 
 // restrictedRefused says p's vendor restricted the account: magpie's words
 // for it (restrictedSaid), or WorkBuddy's own answer as it came — its code
 // 11140 or its displayMsg's words — from a WorkBuddy account, the
 // built-in's or the plugin's. Another vendor's code 11140 is its own, and
-// isn't read so.
+// isn't read so. Nor is another vendor's "suspended", which is credit's
+// most often (creditWords): those whose own words for a suspended account
+// are known are read from their accounts alone (provider.SuspendedBy).
 func restrictedRefused(p provider.Provider, status int, body []byte) bool {
 	w := wordsOf(body)
 	if restrictedSaid(status, w) {
 		return true
 	}
-	return isWorkBuddy(p) && provider.WBRestricted(status, w) || googleSuspended(p, status, body) || claudeAccountOff(p, status, body) || siwcNotEligible(p, status, body)
+	return isWorkBuddy(p) && provider.WBRestricted(status, w) || googleSuspended(p, status, body) || claudeAccountOff(p, status, body) || siwcNotEligible(p, status, body) ||
+		p.TurnedAway(status, body)
 }
 
 // siwcNotEligible says OpenAI won't let p, a ChatGPT API account, share
@@ -1457,7 +1507,8 @@ func wbModelState(p provider.Provider, status int, body []byte) bool {
 }
 
 // modelMoment is the rest of a failure that is the model's moment, not the
-// account's (WorkBuddy's 400 11133, wbModelState, #8096): the account is
+// account's (WorkBuddy's 400 11133, wbModelState, #8096; its queue,
+// wbQueued, #11492): the account is
 // as good as it was, so none is set aside and the failure counts nowhere.
 func modelMoment(why string, status int, now time.Time) Rest {
 	return Rest{Why: why, Status: status, By: "off", Until: now}
@@ -1492,16 +1543,27 @@ type Rest struct {
 	// names it: until the user acts, disabledRest), "ineligible" (OpenAI
 	// won't let a ChatGPT API account share its plan, siwcNotEligible:
 	// until the user acts, disabledRest),
+	// "turned-away" (xAI refused the account three requests in a row, or
+	// denied it its chat endpoint: a quarter of an hour, twice as long each
+	// time again, not asked meanwhile; Failures how many in a row,
+	// restTurnedAway),
 	// "off" (no rest: its provider is set not to rest after an unknown
 	// failure, provider.RestCapOff), "once" (no rest: an account a
 	// provider keeps at once failed a 5xx the first time in a row, its
-	// failure counted; keepAtOnce), "suspended" (an Azure key that
+	// failure counted; keepAtOnce), "rate-off" (no rest: rate limited,
+	// nothing says its quota is used up, and its provider rests only for
+	// that, provider.RateRestOff), "suspended" (an Azure key that
 	// answered before refused 401: a day, or until its probe answers),
 	// "overloaded" (its vendor too busy for the model: from 30s, twice as
 	// long each spell again up to 10 minutes, Failures the spells in a
-	// row; restOverload).
+	// row; restOverload), "plan" (the account's plan doesn't have the
+	// model: from half an hour up to a day, Failures how many times in a
+	// row, or until the plan is read as another; planLacks).
 	By       string `json:"by"`
 	Failures int    `json:"failures,omitempty"` // in a row, for a backoff
+	// Conversations: how many are held from it, By "conversation"
+	// (ConversationHoldsUnder)
+	Conversations int `json:"conversations,omitempty"`
 	// Key is what it rests by, for the app to lift the rest (Unrest)
 	Key string `json:"key,omitempty"`
 	// Model: the one model resting, when the account or key still
@@ -1549,6 +1611,10 @@ type Rest struct {
 	// model doesn't hammer the vendor on every retry (AlanOpsLab,
 	// plugins#2780: 29 404 INVALID_MODEL_ID calls in a minute).
 	unserved bool
+	// unsaid: one model of a key limited in words that don't say whose
+	// limit it is (unsaidLimit). While it rests, another model of the key
+	// refused so too rests the key.
+	unsaid bool
 	// there: another computer's magpie refused one of its models
 	// (remoteModelRest). It routes that model there and holds its own
 	// rests, and what it serves under a name can change at any moment (a
@@ -1684,6 +1750,37 @@ func liftRests(agent, user string, vendorTill bool) {
 		delete(restingUntil.note, k)
 		liftedLocked(k, now)
 	}
+	dropOver(agent, user, now, func(n LimitNotice) bool { return vendorTill == !n.Until.IsZero() })
+}
+
+// windowMoved ends an account's rests out of quota till a time the vendor
+// gave when that time is one of was, the resets of windows a reading has
+// just found started again (provider.OnMoved): the refusal was for a window
+// that has ended, whatever it was last read at. A rest till another time
+// stands, to be asked again once at most (eased).
+func windowMoved(agent, user string, was []time.Time) {
+	named := func(until time.Time) bool {
+		return slices.ContainsFunc(was, func(t time.Time) bool { return provider.SameReset(t, until) })
+	}
+	if agent == "codex" {
+		liftCodexHoldTill(user, named)
+	}
+	defer saveDropped() // after the lock is let go
+	restingUntil.Lock()
+	defer restingUntil.Unlock()
+	now := time.Now()
+	for k, r := range restingUntil.note {
+		if r.agent != agent || !strings.EqualFold(r.user, user) || !(r.Why == failQuota || r.Why == failCredit && agent == "codex") {
+			continue
+		}
+		if !(r.By == "resets" || r.By == "retry-after") || !named(restingUntil.m[k]) {
+			continue
+		}
+		delete(restingUntil.m, k)
+		delete(restingUntil.note, k)
+		liftedLocked(k, now)
+	}
+	dropOver(agent, user, now, func(n LimitNotice) bool { return !n.Until.IsZero() && named(n.Until) })
 }
 
 // askOnRenewalLocked has a rest the vendor gave the time of, out of quota
@@ -1753,6 +1850,7 @@ func init() {
 	provider.OnRenewed(renewed)
 	provider.OnStarted(restarted)
 	provider.OnEased(eased)
+	provider.OnMoved(windowMoved)
 	provider.OnCredits(creditsKnown)
 }
 
@@ -1857,6 +1955,7 @@ func (s *Server) Unrest(key string) bool {
 	liftedLocked(key, time.Now())
 	restingUntil.Unlock()
 	forgetLacks(key, true) // asked again, its models too (lacking)
+	liftXAI(key)           // and what xAI refused on it (xaiRefusals)
 	saveDropped()
 	if kept {
 		saveRests()
@@ -1885,6 +1984,7 @@ func (s *Server) UnrestAll(key string) int {
 	liftedLocked(key, now)
 	restingUntil.Unlock()
 	forgetLacks(key, true)
+	liftXAI(key)
 	// and the notices of its models whose rests ended already
 	for _, n := range LimitNoticesUnder(key + "/") {
 		if dropNotice(n.Key) {
@@ -1927,20 +2027,25 @@ func verifyHeld(c candidate) (string, bool) {
 // refused request each per restrictedRest). The refusal is the answer:
 // no wait mends it, and the vendor's risk control counts each request
 // against the account. Its rest ending, or lifted on the Routing page,
-// it is asked again.
-func restrictedHeld(c candidate) (int, string, bool) {
+// it is asked again. An account xAI turned away (By "turned-away") is held
+// the same, told when it is asked again. The rest comes back, its Status
+// and Error as they are given.
+func restrictedHeld(c candidate) (Rest, bool) {
 	r, ok := restOf(c.restKey())
 	if !ok && c.restID() != c.restKey() {
 		r, ok = restOf(c.restID())
 	}
-	if !ok || r.Why != failRestricted || r.said == "" {
-		return 0, "", false
+	if !ok || r.Why != failRestricted && r.By != byTurnedAway || r.said == "" {
+		return Rest{}, false
 	}
-	status := r.Status
-	if status < 400 {
-		status = http.StatusForbidden
+	if r.Status < 400 {
+		r.Status = http.StatusForbidden
 	}
-	return status, r.said, true
+	r.Error = r.said
+	if r.By == byTurnedAway {
+		r.Error = heldSaid(r, time.Now())
+	}
+	return r, true
 }
 
 // resetsIn is how long until a used-up ChatGPT account is back, as its
@@ -2017,15 +2122,27 @@ var zhipuResets = lazyre.New(`(?:\bYour limit will reset at|您的限额将在)\
 // Remote magpie's user, may be on another clock than this magpie's, so the
 // offset goes with it: "20:12 UTC+8" today, else "Oct 16 09:00 UTC+8".
 // Without it a magpie on UTC+8 said "not asked again before 17:12" to a
-// user who couldn't tell whose 17:12 it was (Player on Discord).
+// user who couldn't tell whose 17:12 it was (Player on Discord). A time
+// less than heldSeconds off has its seconds: WorkBuddy AI's limit back at
+// 16:23:19 was answered "not asked again before 16:23" at 16:23:01 and on,
+// which read as the account asked before its time (plugins#2668).
 func heldClock(t, now time.Time) string { return heldClockIn(t, now, time.Local) }
+
+// heldSeconds is how near a time heldClock says is for its seconds to be
+// said too.
+const heldSeconds = 10 * time.Minute
 
 // heldClockIn is heldClock on the clock of loc.
 func heldClockIn(t, now time.Time, loc *time.Location) string {
 	t, now = t.In(loc), now.In(loc)
-	s := t.Format("Jan 2 15:04")
+	clock := "15:04"
+	if t.Sub(now) < heldSeconds {
+		// a part of a second counts as one, as Retry-After has it
+		t, clock = t.Add(time.Second-1).Truncate(time.Second), "15:04:05"
+	}
+	s := t.Format("Jan 2 " + clock)
 	if y, m, d := t.Date(); now.Year() == y && now.Month() == m && now.Day() == d {
-		s = t.Format("15:04")
+		s = t.Format(clock)
 	}
 	_, off := t.Zone()
 	sign := "+"
@@ -2379,6 +2496,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// as soon as the switch is off
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
+	if retentionRefused(status, body) {
+		// the account's data retention mode at Bedrock refused the model:
+		// nothing else is affected, and it answers once the mode is set
+		return Rest{Why: why, Status: status, By: "off", Until: now}
+	}
 	if s.offlineFailure(c, status, body) {
 		// this computer had no network: the provider is as good as it
 		// was, and is asked again once the network is back (offline.go)
@@ -2395,6 +2517,13 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	if loopedBack(c, status) {
 		// a remote magpie the request came back to: the way is closed
 		// for this request, not the remote (remote_loop.go)
+		return Rest{Why: why, Status: status, By: "off", Until: now}
+	}
+	if provider.LocalFolderRefused(status, body) {
+		// it works in a folder on the computer magpie runs on, and the
+		// agent asking isn't connected there (local_folder.go), a Remote
+		// magpie's word for one of its own included: it answers the next
+		// agent that is
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
 	if lanUnreached(c, status, body) {
@@ -2452,7 +2581,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// refused on every account alike (mimi001234); none is set aside
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
-	if wbModelState(c.p, status, body) {
+	if wbModelState(c.p, status, body) || wbQueued(c.p, status, body) {
 		return modelMoment(why, status, now)
 	}
 	if sessionIDRequired(status, body) {
@@ -2468,7 +2597,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// 400, 403 (Factory's content_policy_rejected), 422 (NVIDIA NIM's
 		// content safety screening), 451, or a 502 wrapping Anthropic's
 		// safeguards refusal (#10216): read from the vendor's error object
-		if _, ok := policyRefusal(body); ok {
+		if _, ok := policyRefusal(body); ok || xaiRefusal(c.p, status, body).content {
 			// the safety filter refused the request's content (#3274:
 			// Codex's 400 cyber_policy), read from the vendor's error
 			// object, never from words a body may echo of the request:
@@ -2502,6 +2631,23 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	// the vendor too busy for the request: the model's moment, not the
 	// account's fault (vendorOverloaded)
 	overloaded := why == failOther && !unserved && c.model != "" && vendorOverloaded(status, body)
+	// its provider rests only for a quota used up (rate_rest_off.go): a
+	// 429 that names none is one when a window is at 100%, spent till then,
+	// and otherwise a moment's, for which it doesn't rest
+	var spent time.Time
+	rateOff := false
+	if c.p.RestsOnlySpent() && (why == failRate || why == failOther && status == http.StatusTooManyRequests && !unserved) {
+		if spent = c.spentTill(sharedPool, now); !spent.IsZero() {
+			why, pooled = failQuota, c.spentPooled(now)
+		} else {
+			rateOff = passingRate(header, body, now)
+		}
+	}
+	if spent.IsZero() {
+		// nothing says whose limit it is: the model's, till another of
+		// the key's is refused so too (unsaid_limit.go)
+		c.limits = unsaidLimit(c, why, status, header, body, now)
+	}
 	said := c.p.MaskError(provider.APIError(body, http.StatusText(status)))
 	r := Rest{Why: why, Status: status, By: "cooldown", Error: clipRunes(strings.TrimSpace(said), restErrorRunes)}
 	if hint := c.p.RefusalHint(status, body); hint != "" {
@@ -2531,6 +2677,17 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// key refused, a model not served or a plain failure rests it as
 		// before
 		r.By, r.Until = "off", now
+		return r
+	}
+	if rateOff {
+		// neither rested nor counted. It still sinks where the user has
+		// the rate limited sent to the back, and its windows are read
+		// again, for the one that filled since
+		if why == failRate {
+			c.sinkRated(header, body, sharedPool, now)
+		}
+		c.rereadRated(now)
+		r.By, r.Until = "rate-off", now
 		return r
 	}
 	if why == failCredit || why == failQuota {
@@ -2588,7 +2745,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// half hour for good, and on each request when the rest of
 			// its group rested too (FarSignalX on X)
 			id := c.restKey()
-			if c.p.PaidBesideFree(c.model) || c.p.FreeBesidePaid(c.model) || modelLimited(c, why, body) {
+			if c.p.PaidBesideFree(c.model) || c.p.FreeBesidePaid(c.model) || modelLimited(c, why, body) || c.limits != scopeKey {
 				id = c.restID()
 			}
 			d, r.By, r.Failures, guessed = creditBackoff(id, header, body, now)
@@ -2632,7 +2789,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		if own > 0 {
 			d = own
 		}
-		if w := resetsAt(body, now); w > 0 {
+		if w := max(resetsAt(body, now), resetsNoted(header, now)); !spent.IsZero() && spent.Sub(now) >= w {
+			// a rate limit's own reset, sooner than the window it is
+			// out of, says nothing of the window
+			d, r.By = spent.Sub(now), "window"
+		} else if w := resetsAt(body, now); w > 0 {
 			d, r.By = w, "resets"
 		} else if w := clineBackIn(c, body); w > 0 {
 			d, r.By = w, "resets"
@@ -2678,17 +2839,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	case failRate:
 		d, r.By, r.Failures = s.rateRest(c, header, body, sharedPool, now)
 		// rate limited with quota left: to the back, where the order sinks
-		if c.full(now).IsZero() && !(c.isOpenRouterFree() && sharedPool) {
-			// a remote magpie's rest is the model's alone (caa53673, the
-			// key's own limit apart): the sink keeps the same scope, or
-			// one model's 429 would send the remote's other models, never
-			// limited, behind the others too
-			if remoteModelRest(c, failRate, header) || modelLimitedBy(c, failRate, header, body) || freeRateAlone(c, failRate) {
-				sink(c.restID(), now)
-			} else {
-				sink(c.restKey(), now)
-			}
-		}
+		c.sinkRated(header, body, sharedPool, now)
 	case failRestricted:
 		// out until the vendor lifts it: an appeal, not a wait (#1849).
 		// Its words, for restrictedHeld to give again while it rests
@@ -2697,6 +2848,14 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// disabled for Google's terms: out until the user checks it
 			// again or removes it, its row saying so (disabledRest)
 			d, r.By, r.Vendor = disabledRest, "disabled", "Google"
+		}
+		if by := c.p.SuspendedBy(status, body); by != "" {
+			// suspended or banned, its vendor says, and nothing of when it
+			// won't be: out as one disabled is
+			d, r.By, r.Vendor = disabledRest, "disabled", by
+		} else if c.p.XAIDenied(status, body) {
+			d, r.Failures = restDenied(c, now)
+			r.By, r.Vendor = byTurnedAway, "xAI"
 		}
 		r.said = said
 		if siwcNotEligible(c.p, carriedStatus(status, body), body) {
@@ -2745,6 +2904,12 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// Discord: two ChatGPT Business accounts banned after days of
 			// 529s)
 			d, r.By, r.Failures = restOverload(c, header, now)
+			break
+		}
+		if modelUnserved && planLacks(c, status, header, body, now) {
+			// until the user buys a plan: not asked every ten minutes
+			d, r.Failures = planRest(c, c.restID(), now)
+			r.By = byPlan
 			break
 		}
 		counted := c.restKey()
@@ -2916,6 +3081,9 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	if remoteModelRest(c, why, header) {
 		id, r.there = c.restID(), true
 	}
+	if c.limits != scopeKey && id == c.restKey() {
+		id, r.unsaid = c.restID(), c.limits == scopeUnsaid
+	}
 	r.Key = id
 	if id == c.restID() {
 		r.Model = c.model
@@ -2989,10 +3157,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// switch still takes it as a spare for Claude Code on Opus
 		provider.NoteClaudeModelOut(a.User, c.model, standing, r.said, r.By == "resets" || r.By == "window" || r.By == "retry-after")
 	}
-	if id == c.restKey() && (why == failQuota || why == failCredit) {
+	if (id == c.restKey() || r.unsaid) && (why == failQuota || why == failCredit) {
 		// a pool routed Until used up goes on from it, though it renews
 		// before the pool's next request (dzxx0496); one model of it
-		// refused leaves the account in use for the others
+		// refused leaves the account in use for the others, but where
+		// the refusal doesn't say whose quota it is (unsaidLimit)
 		routes.Drained(c.rest)
 	}
 	if kept {
@@ -3062,12 +3231,16 @@ func restFail(r Rest, status int, body []byte) string {
 }
 
 // modelCooledDown is a relay's refusal of one model whose pooled
-// credentials cooled down (modelCooling): out of quota, credit or rate,
+// credentials cooled down (modelCooling) or are spent (poolSpent): out of quota, credit or rate,
 // the limit is that model's on the relay, and the key's other models are
 // still asked (#3039). Its rest, its ladder and its sink are the model's,
 // as a remote magpie's are (remoteModelRest).
 func modelCooledDown(why string, body []byte) bool {
-	return (why == failQuota || why == failCredit || why == failRate) && modelCooling.Match(wordsOf(body))
+	if why != failQuota && why != failCredit && why != failRate {
+		return false
+	}
+	w := wordsOf(body)
+	return modelCooling.Match(w) || poolSpent.Match(w)
 }
 
 // modelLimited says a refusal for want of quota, credit or rate is the
@@ -3207,7 +3380,8 @@ func claudeModelRate(c candidate, why string, header http.Header, body []byte) b
 // WJaunita45604 on X). The limit is that model's, on that key or account:
 // its other models are still asked, where the whole key used to rest until
 // the one model came back. A refusal that names no model, or another, is the
-// key's as before, and so is one for want of credit, a balance every model
+// key's or account's, but for a provider whose limits magpie knows nothing
+// of (unsaidLimit); and so is one for want of credit, a balance every model
 // draws on.
 func modelNamed(c candidate, why string, body []byte) bool {
 	if c.model == "" || why != failRate && why != failQuota {
@@ -3482,7 +3656,7 @@ func vendorSaidWhen(header http.Header, body []byte) bool {
 // count where it is, so one request's own retries don't stretch it.
 func (s *Server) rateRest(c candidate, header http.Header, body []byte, sharedPool bool, now time.Time) (time.Duration, string, int) {
 	id := c.restKey()
-	if c.isOpenRouterFree() && sharedPool || remoteModelRest(c, failRate, header) || modelLimitedBy(c, failRate, header, body) || freeRateAlone(c, failRate) {
+	if c.isOpenRouterFree() && sharedPool || remoteModelRest(c, failRate, header) || modelLimitedBy(c, failRate, header, body) || freeRateAlone(c, failRate) || c.limits != scopeKey {
 		id = c.restID()
 	}
 	n := 1
@@ -3529,11 +3703,16 @@ func (s *Server) rateRest(c candidate, header http.Header, body []byte, sharedPo
 // nor is a key whose vendor goes on past its windows on a balance it
 // holds (Kimi Code's booster, #5721).
 func (c candidate) full(now time.Time) time.Time {
+	return c.fullAt(provider.SpentShareOf(c.p.Routing), now)
+}
+
+// fullAt is full with a window used up at share.
+func (c candidate) fullAt(share float64, now time.Time) time.Time {
 	a, _ := c.allowance()
 	if spendsCredits(c.p, a) || c.p.Account == nil && a.OnCredits() {
 		return time.Time{}
 	}
-	full := a.Full(c.windowsModel(), provider.SpentShareOf(c.p.Routing), now)
+	full := a.Full(c.windowsModel(), share, now)
 	// a Claude account Claude Code said is out for the model's family
 	// alone ("You've hit your Fable limit", claude-limits.json: from the
 	// warm-up, a /usage run or a refusal it wrote) is full for that
@@ -3770,7 +3949,9 @@ func keepRetry(dst, src http.Header, body []byte) {
 		// time goes on beside it, for restAfter to rest it that long
 		dst.Set(resetsHeader, strconv.FormatInt(now.Add(d).Unix(), 10))
 		if dst.Get("Retry-After") == "" {
-			dst.Set("Retry-After", strconv.Itoa(int(d.Seconds())))
+			// a part of a second counts as one: a client that waits what it
+			// is told isn't back before the vendor's time
+			dst.Set("Retry-After", strconv.Itoa(int((d+time.Second-1)/time.Second)))
 		}
 	}
 	if src.Get(remoteKeyLimitHeader) != "" {
@@ -3838,6 +4019,20 @@ func remoteSessionCap(p provider.Provider, status int, body []byte) bool {
 func routedThere(header http.Header) bool {
 	return header.Get(answeredThereHeader) != ""
 }
+
+// askedInFull says a failure came of a try that asked all it could: another
+// magpie's after its own routing (routedThere), or a Claude account's after
+// both the interactive mode and claude -p, in the stream its client waits
+// on (askedTwiceHeader). Neither is asked again; other members still are.
+func askedInFull(header http.Header) bool {
+	return routedThere(header) || header.Get(askedTwiceHeader) != ""
+}
+
+// askedTwiceHeader carries, from the Claude bridge to the routing loop,
+// that a turn's message the interactive mode didn't take was told to claude
+// -p in the same stream already (relayFailing): its failure there, a 502
+// that passes by its words, had the account asked again all the same.
+const askedTwiceHeader = "X-Magpie-Asked-Twice"
 
 // answeredThereHeader carries, from keepRetry to restAfter, the provider
 // another magpie named on its refusal (providerHeader): the refusal is
@@ -4015,6 +4210,7 @@ type weighing struct {
 	lefts map[allowanceKey]left // the allowance of each account and model
 
 	tokens map[string]float64 // least used: tokens each served lately
+	calls  map[string]float64 // least used, of a media request: those each answered lately (servedMedia)
 
 	// free is each seat's model costing nothing there, by rest key: filled
 	// only when the routing weighs by it (routes.Strategy.ByFree)
@@ -4027,9 +4223,11 @@ type weighing struct {
 	expires map[string]time.Time
 
 	// speed is each seat's speed lately, by restID (a group's heads can
-	// be two models on one key): filled only when the routing weighs by
-	// it (routes.Strategy.BySpeed)
-	speed map[string][2]float64
+	// be two models on one key): its ms to the first token, its tokens a
+	// second, and its upload's bytes a second where this request's size
+	// counted (uploadOf). Filled only when the routing weighs by it
+	// (routes.Strategy.BySpeed)
+	speed map[string][3]float64
 
 	// price is what each seat's model costs at the request's time, by
 	// restID (a group's heads can be two models on one key): filled only
@@ -4053,9 +4251,34 @@ var priceClock = time.Now
 type seatPrice struct {
 	in, out, cache float64
 	peak           bool
+	// a media request's (provider.UnitPrice): by is what each is the price
+	// of when that isn't tokens of text, free when its model is said to
+	// cost nothing there
+	by   string
+	each float64
+	free bool
+}
+
+// tell is pr as the trace tells it.
+func (pr seatPrice) tell() *SeatPrice {
+	sp := &SeatPrice{Input: pr.in, Output: pr.out, CacheRead: pr.cache, Peak: pr.peak, Free: pr.free, Each: pr.each}
+	if pr.by != "" {
+		_, sp.Unit, _ = strings.Cut(pr.by, ":")
+		switch {
+		case sp.Unit == catalog.UnitToken:
+			sp.Unit = "token"
+		case sp.Unit == catalog.UnitSecond && strings.HasPrefix(pr.by, "audio."):
+			sp.Unit, sp.Each = "minute", pr.each*60 // as its vendors price it
+		}
+	}
+	return sp
 }
 
 func seatPriceOf(c candidate, set settings.Settings, at time.Time) (seatPrice, bool) {
+	if c.media {
+		u, ok := c.p.UnitPriceAt(set, c.model, at)
+		return seatPrice{in: u.In, out: u.Out, by: u.By, each: u.Price, free: u.Free}, ok
+	}
 	pr, ok := c.p.PriceAt(set, c.model, at)
 	if !ok {
 		return seatPrice{}, false
@@ -4063,6 +4286,28 @@ func seatPriceOf(c candidate, set settings.Settings, at time.Time) (seatPrice, b
 	peak := pr.Peak.At(at)
 	pr = pr.In(at)
 	return seatPrice{in: pr.Input, out: pr.Output, cache: pr.CacheRead, peak: peak}, true
+}
+
+// sameUnit is whether Cheapest can rank cs by their prices: always for a
+// chat, whose models are all priced by the token; for a media request only
+// when those that cost something are priced by the same thing
+// (seatPrice.by). One with no price known goes last either way.
+func sameUnit(cs []candidate, price map[string]seatPrice) bool {
+	by, some := "", false
+	for _, c := range cs {
+		if !c.media {
+			continue
+		}
+		pr, ok := price[c.restID()]
+		switch {
+		case !ok, pr.free:
+		case some && pr.by != by:
+			return false
+		default:
+			by, some = pr.by, true
+		}
+	}
+	return true
 }
 
 type allowanceKey struct {
@@ -4094,6 +4339,7 @@ type left struct {
 	// unreached: how many of soon's windows Smart passes over, as they
 	// can't be used up before they renew any more (Allowance.Unreached)
 	unreached int
+	lost      time.Time // when the first of what its windows have left is lost (Allowance.LostAt)
 	lapsing   float64   // points of used lost soon unspent (Allowance.Lapsing)
 	lapse     time.Time // when the soonest of what is left is lost (Allowance.Lapse)
 	pace      float64   // weekly pace: share of its week left per hour until it renews
@@ -4242,7 +4488,7 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			pc, due := a.Pace(m, now)
 			amt, of, unit := a.Count(m, now)
 			rs := a.Restarts(now)
-			l := left{used: u, renews: r, fullest: a.Fullest(m, now), fullestName: a.FullestName(m, now), soon: a.Renewal(m, now), unreached: a.Unreached(m, now), lapse: a.Lapse(m, now), lapsing: a.Lapsing(m, now), pace: pc, due: due, amount: amt, of: of, unit: unit,
+			l := left{used: u, renews: r, fullest: a.Fullest(m, now), fullestName: a.FullestName(m, now), soon: a.Renewal(m, now), lost: a.LostAt(m, now), unreached: a.Unreached(m, now), lapse: a.Lapse(m, now), lapsing: a.Lapsing(m, now), pace: pc, due: due, amount: amt, of: of, unit: unit,
 				restarts: rs, dueRestart: !rs.IsZero() && due.Equal(rs), credits: spendsCredits(c.p, a)} // one not known counts as unused
 			l.dueExpiry = !l.dueRestart && !l.lapse.IsZero() && due.Equal(l.lapse)
 			l.dueLeft, l.dueShort = a.PaceShort(m, now)
@@ -4275,7 +4521,14 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 		return cs, wg
 	}
 	seats := make([]routes.Seat, len(cs))
+	// a media request is weighed by those each answered lately, not by
+	// the tokens its chats used (servedMedia)
+	byCalls := cs[0].media && p.Routing == provider.LeastUsed
 	routed.Lock()
+	used := routed.used
+	if byCalls {
+		used = routed.calls
+	}
 	for i, c := range cs {
 		l, known := wg.lefts[c.allowanceKey()]
 		pace := l.pace
@@ -4283,15 +4536,20 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			pace = provider.FreshPace
 		}
 		seats[i] = routes.Seat{Key: c.rest, Account: c.p.Account != nil, Known: known, Learns: learns(c, wg.lefts),
-			Used: l.used, WeekLow: l.weekLow, Soon: l.soon, Unreached: l.unreached, Lapse: l.lapse, Lapsing: l.lapsing, Pace: pace, Weight: keyWeight(c), Resting: resting(c), Tokens: routed.used[c.restKey()].now(now), Credits: l.credits, First: l.first,
+			Used: l.used, WeekLow: l.weekLow, Soon: l.soon, Lost: l.lost, Unreached: l.unreached, Lapse: l.lapse, Lapsing: l.lapsing, Pace: pace, Weight: keyWeight(c), Resting: resting(c), Tokens: used[c.restKey()].now(now), Credits: l.credits, First: l.first,
 			Trial: l.credits && c.p.Account != nil && strings.HasPrefix(c.p.Account.UsageAgent(), "plugin:"),
 			Left:  l.bal, LeftIn: l.balIn, Spent: spentRest(c), Lead: c.p.UseFirst}
 	}
 	routed.Unlock()
 	if st.ByUse {
-		wg.tokens = map[string]float64{}
+		by := map[string]float64{}
 		for i, c := range cs {
-			wg.tokens[c.rest] = seats[i].Tokens
+			by[c.rest] = seats[i].Tokens
+		}
+		if byCalls {
+			wg.calls = by
+		} else {
+			wg.tokens = by
 		}
 	}
 	if st.ByFree {
@@ -4299,7 +4557,12 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 		// reads each candidate's provider list (provider.FreeModel)
 		wg.free = map[string]bool{}
 		for i, c := range cs {
-			free := c.p.FreeModel(c.model)
+			free := false
+			if c.media {
+				free = c.p.FreeSaid(settings.Shared(), c.model)
+			} else {
+				free = c.p.FreeModel(c.model)
+			}
 			seats[i].Free, wg.free[c.rest] = free, free
 		}
 	}
@@ -4328,10 +4591,21 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 	if st.BySpeed {
 		// a map lookup each (speed.go): what was measured as answers
 		// ended, never the usage history
-		wg.speed = map[string][2]float64{}
+		wg.speed = map[string][3]float64{}
 		for i, c := range cs {
+			if c.media || c.decides {
+				// no answer of these is timed, so no turn is spent on
+				// finding out: a chat's speed says nothing of a picture's,
+				// and a decision goes by what chats told of the model
+				seats[i].Untimed = true
+				if c.media {
+					continue
+				}
+			}
 			seats[i].TTFT, seats[i].TPS = speedOf(c, now)
-			wg.speed[c.restID()] = [2]float64{seats[i].TTFT, seats[i].TPS}
+			var up float64
+			seats[i].Upload, up = uploadOf(c, now)
+			wg.speed[c.restID()] = [3]float64{seats[i].TTFT, seats[i].TPS, up}
 		}
 	}
 	if st.ByPrice {
@@ -4345,7 +4619,20 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 				continue
 			}
 			seats[i].Priced, seats[i].Cost, seats[i].CacheCost = true, pr.in+pr.out, pr.cache
+			if pr.by != "" {
+				seats[i].Cost = pr.each * 1e6 // a million, so a second's price isn't within Cheapest's hair of another's
+			}
 			wg.price[c.restID()] = pr
+		}
+		if !sameUnit(cs, wg.price) {
+			// an image's price and a million tokens' rank nothing: those
+			// that cost something count alike, after the free ones and
+			// before one with no price known
+			for i, c := range cs {
+				if seats[i].Priced && !wg.price[c.restID()].free {
+					seats[i].Cost, seats[i].CacheCost = 1, 0
+				}
+			}
 		}
 	}
 	if st.ByWindow {

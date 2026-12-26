@@ -660,14 +660,22 @@ func Providers(ctx context.Context) ([]Provider, error) { return ProvidersAsking
 // providers in ids are told refresh: true, and are asked though switched
 // off in magpie (ListingOff): the user's own Fetch models of one kept the
 // list it told last, an account signed out since included, and said "0
-// models · same as last time" (plugins#2199).
+// models · same as last time" (plugins#2199). They alone are asked: every
+// other provider's row keeps the list it had, so a slow one takes none
+// of their time (#2803).
 func ProvidersAsking(ctx context.Context, ids ...string) ([]Provider, error) {
+	refresh := userRefresh(ctx) && len(ids) > 0
 	provMu.Lock()
-	epoch, scope := provEpoch, listScope{}
-	scope.widen(nil, nil, append(slices.Collect(maps.Keys(provScope.ask)), ids...))
+	epoch, scope := provEpoch, listScope{some: refresh}
+	// A user's fetch asks just these providers (#2803). A sign-in
+	// waiting for a listing of its own still gets that listing.
+	if !refresh {
+		scope.ask = maps.Clone(provScope.ask)
+	}
 	provMu.Unlock()
+	scope.ask = addTo(scope.ask, ids)
 	args := listingArgs(scope)
-	if userRefresh(ctx) && len(ids) > 0 {
+	if refresh {
 		args["refresh"] = slices.Compact(slices.Sorted(slices.Values(ids)))
 		if typed := typedOptionsOf(ctx, ids); len(typed) > 0 {
 			args["typed"] = typed
@@ -684,6 +692,10 @@ func ProvidersAsking(ctx context.Context, ids ...string) ([]Provider, error) {
 	var ps []Provider
 	if err := Call(ctx, "providers", args, &ps); err != nil {
 		return nil, err
+	}
+	if refresh {
+		ps, _ = publishProviders(ps, &epoch, ids)
+		return ps, nil
 	}
 	ps = commitProviders(ps, nil)
 	provMu.Lock()
@@ -766,21 +778,38 @@ func commitProviders(ps []Provider, epoch *uint64) []Provider {
 // when the one kept now is another: nil when it is the same, nothing was
 // kept before, or a newer invalidation stood.
 func keepProviders(ps []Provider, epoch *uint64) (kept, before []Provider) {
+	return publishProviders(ps, epoch, nil)
+}
+
+// publishProviders is keepProviders, or with asked the user's fetch of
+// those providers alone: the others' rows keep their lists (keepQuiet),
+// and a listing of them waiting is neither answered nor stopped. A newer
+// invalidation doesn't lose what the asked told, as it is often their own:
+// a models hook that renewed its sign-in saved it (savedAgain). Their
+// rows then go over the list as it is now, and nothing else of ps does.
+func publishProviders(ps []Provider, epoch *uint64, asked []string) (kept, before []Provider) {
 	// Serialize publishers without blocking Cached on Windows rename retries.
 	provWriteMu.Lock()
 	defer provWriteMu.Unlock()
 	provMu.Lock()
-	if epoch != nil && provEpoch != *epoch {
+	stale := epoch != nil && provEpoch != *epoch
+	if stale && asked == nil {
 		provMu.Unlock()
 		return ps, nil
 	}
 	ps = keepListed(ps, provCache)
+	if stale {
+		ps = askedOver(ps, provCache, asked)
+	}
 	ps = keepUnloaded(ps, provCache)
 	was := provCache
-	provCache, provGood, provTried = ps, true, true
+	provCache = ps
 	provKeptAt = time.Now()
-	if epoch != nil {
-		provScope.listed()
+	if asked == nil {
+		provGood, provTried = true, true
+		if epoch != nil {
+			provScope.listed()
+		}
 	}
 	provMu.Unlock()
 	b, err := json.Marshal(ps)
@@ -1092,6 +1121,26 @@ func keepListed(ps, last []Provider) []Provider {
 	return ps
 }
 
+// askedOver is last with the rows of the providers in asked as ps tells
+// them; one that another plugin serves by now, or that left, stays so.
+func askedOver(ps, last []Provider, asked []string) []Provider {
+	if last == nil {
+		if last = savedProviders(); last == nil {
+			return ps
+		}
+	}
+	out := slices.Clone(last)
+	for i, l := range out {
+		if !slices.Contains(asked, l.ID) {
+			continue
+		}
+		if j := slices.IndexFunc(ps, func(p Provider) bool { return p.ID == l.ID && p.Spec == l.Spec }); j >= 0 {
+			out[i] = ps[j]
+		}
+	}
+	return out
+}
+
 // keepQuiet is p, a row the listing asked nothing (Quiet), with the
 // lists l told last: the provider's and each account's, as they were,
 // fallen back or not. Only the provider's and a fallen-back account's
@@ -1268,9 +1317,26 @@ func Answered() bool {
 	return provGood
 }
 
-// Settle waits for Cached's refreshes to end, stops the host, waits for
-// the hooks told of a change (Told) and forgets the plugins (UseCached
-// nil): for tests, whose folders the host runs in go when they end, so
+var (
+	onSettleMu sync.Mutex
+	onSettle   []func()
+)
+
+// OnSettle registers f for Settle to wait for before it stops anything: the
+// work a package above this one leaves running behind an answer, which asks
+// the plugins and writes in the test's folder. The last registered runs
+// first, as a package's init runs after those of the packages it imports,
+// and its work is what may begin theirs.
+func OnSettle(f func()) {
+	onSettleMu.Lock()
+	onSettle = append(onSettle, f)
+	onSettleMu.Unlock()
+}
+
+// Settle waits for the work left running over the plugins (OnSettle) and
+// Cached's refreshes to end, stops the host, waits for the hooks told of a
+// change (Told) and forgets the plugins (UseCached nil): for tests, whose
+// folders the host runs in go when they end, so
 // the next test starts with nothing of this one's running or seen. Each
 // ask is bounded and the retries are few, so this waits a bounded time
 // even for a host that never answers.
@@ -1280,6 +1346,12 @@ func Answered() bool {
 // folder as it went, or in the next test's, while that one signed in
 // (#2449).
 func Settle() {
+	onSettleMu.Lock()
+	fs := slices.Clone(onSettle)
+	onSettleMu.Unlock()
+	for _, f := range slices.Backward(fs) {
+		f()
+	}
 	// no change to the plugins waits to start a host (staleLater), and
 	// the next test's path plugins are looked at whole until loaded
 	staleStop()
@@ -2279,7 +2351,7 @@ func AccountCalls(ctx context.Context, provider, account string, since time.Time
 
 // AccountUsage asks the plugin for account's usage of provider.
 func AccountUsage(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, false, false, false)
+	return accountUsage(ctx, provider, account, false, false, false, false)
 }
 
 // AccountUsagePrintOnly is AccountUsage with printOnly in the hook's
@@ -2287,7 +2359,7 @@ func AccountUsage(ctx context.Context, provider, account string) (Usage, error) 
 // or agy's TUI (plugins#1824). magpie asks so for the one reading of agy's
 // usage the user asks for; a plugin that doesn't know it reads as usual.
 func AccountUsagePrintOnly(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, true, false, false)
+	return accountUsage(ctx, provider, account, true, false, false, false)
 }
 
 // AccountUsageCmdOnly is AccountUsagePrintOnly with usageCmdOnly in the
@@ -2298,7 +2370,7 @@ func AccountUsagePrintOnly(ctx context.Context, provider, account string) (Usage
 // `agy usage`, is missing or of unknown version, or sits behind the
 // Antigravity app's gateway.
 func AccountUsageCmdOnly(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, true, false, true)
+	return accountUsage(ctx, provider, account, true, false, true, false)
 }
 
 // AccountUsageAsked is AccountUsagePrintOnly with asked in the hook's
@@ -2308,10 +2380,18 @@ func AccountUsageCmdOnly(ctx context.Context, provider, account string) (Usage, 
 // makes by itself (plugins#1923). A plugin that doesn't know it reads as
 // usual.
 func AccountUsageAsked(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, true, true, false)
+	return accountUsage(ctx, provider, account, true, true, false, false)
 }
 
-func accountUsage(ctx context.Context, provider, account string, printOnly, asked, usageCmdOnly bool) (Usage, error) {
+// AccountUsageTimed is AccountUsage with timed in the hook's options:
+// magpie makes this read by itself, not for the user. workbuddy asks for
+// the credits alone then, while the lists behind them are recent (#2156).
+// A plugin that doesn't know it reads as usual.
+func AccountUsageTimed(ctx context.Context, provider, account string) (Usage, error) {
+	return accountUsage(ctx, provider, account, false, false, false, true)
+}
+
+func accountUsage(ctx context.Context, provider, account string, printOnly, asked, usageCmdOnly, timed bool) (Usage, error) {
 	var u Usage
 	params := map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}
 	if printOnly {
@@ -2322,6 +2402,9 @@ func accountUsage(ctx context.Context, provider, account string, printOnly, aske
 	}
 	if usageCmdOnly {
 		params["usageCmdOnly"] = true
+	}
+	if timed {
+		params["timed"] = true
 	}
 	err := Call(ctx, "usage", params, &u)
 	return u, err

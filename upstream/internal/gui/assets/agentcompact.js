@@ -6,6 +6,7 @@
 // every agent's row stays in Settings for when no agent holds it. app.js
 // imports this when an agent's sheet holds Long conversations, so it weighs
 // nothing on the core.
+import "./agentwindow.js";
 const compactFill = function (list, a) {
   const kind = kindOf(a);
   const row = el("div", "row pref agent-compact");
@@ -254,10 +255,49 @@ const AGENT_PREFS_FOLDED = { codexImagesRow: (s) => !!s.codexImages };
 // Discord): the ChatGPT accounts, the conversation's provider, or an
 // image model; drawn with drawCodexAsync, which app.js imports this for
 function drawCodexImages(s) {
-  $("#codexImagesRow .who").title = t("Where Codex’s image tool draws; same as the session, on the conversation’s provider when it has an image model, sent as Codex sends it, else on the ChatGPT accounts");
+  const who = $("#codexImagesRow .who");
+  for (const x of who.querySelectorAll(".sub")) x.remove();
+  if (s.codexNoDraw) return drawCodexNoTool(s, who);
+  who.title = t("Where Codex’s image tool draws; same as the session, on the conversation’s provider when it has an image model, sent as Codex sends it, else on the ChatGPT accounts");
   codexPick(s, "codexImages", "Codex image generation", "codex-images", [
     { value: "", label: t("ChatGPT accounts"), icon: "openai", reset: true },
     { value: "session", label: t(SAME_SESSION), icon: "generic" }], s.imageGenModels || []);
+}
+
+// drawCodexNoTool: the row while Codex is signed in to a Free ChatGPT
+// account (xiaoxiaofeihh on X). Codex has no image tool there for the pick
+// above to steer, so the row says so and offers Magpie Image instead; with
+// it on, the row names it and leads to the model it draws with. Turned on
+// by this click alone, once the user picked that model: a picture costs
+// money (the owner, 12-25).
+function drawCodexNoTool(s, who) {
+  who.removeAttribute("title");
+  const val = $("#codexImagesPick"), libOff = featuresOff.has("library");
+  const model = (e) => openSettingsAt(e, "models", "#imageGenRow");
+  const button = (name, click, ...parts) => {
+    const b = condButton(name);
+    b.append(...parts, el("span", "", t(name)));
+    b.onclick = click;
+    val.replaceChildren(b);
+    return b;
+  };
+  if (s.codexNoDraw === "on") return button("Magpie Image", model, icon("magpie"));
+  who.append(el("div", "sub", t("Codex has no image tool of its own on a Free account")));
+  // the way to the Library's own switch, or to the Library turned off
+  if (libOff || s.codexNoDraw === "off") {
+    who.append(...libWay("magpie-image", t("Turn on Magpie Image"), "codex-no-draw"));
+    return val.replaceChildren();
+  }
+  const set = s.imageGen && s.imageGen !== "off" && s.imageGen !== s.imageGenMissing;
+  if (!set) return button("Choose an image model…", model);
+  const b = button("Turn on Magpie Image", () => {
+    b.disabled = true;
+    writingPrefs(api("settings/codex-draw", {})).then((ns) => {
+      prefs = ns;
+      renderSettings();
+      status(t("Codex has Magpie Image in new sessions"), "ok", 4000);
+    }).catch((err) => { b.disabled = false; settingsErr(err); });
+  });
 }
 
 // The user's own settings of the agent's (agent.Field.Own: Claude Code's
@@ -266,7 +306,8 @@ function drawCodexImages(s) {
 // taken back when magpie lets go of the agent. The compaction percent
 // (compactPctRow) comes first in the same fold.
 function ownFieldsFold(list, a) {
-  const own = (a.own || []).filter((f) => !f.setting || f.setting.advanced);
+  // the action check's switch is in the auto mode model's picker (actioncheck.js)
+  const own = (a.own || []).filter((f) => f.key !== "action_check" && (!f.setting || f.setting.advanced));
   const pct = compactPctRow(a);
   // magpie's own rows of the agent's that are seldom changed (Codex's
   // image generation), first in it
@@ -423,12 +464,13 @@ window.compactOwnLines = function (box, s) {
   }
 };
 
-// Its own context windows come in the same sheet, last (agentwindow.js).
+// Its own context windows come in the same sheet, last (agentwindow.js),
+// drawn with the rest: the sheet is measured right after (#6373).
 window.agentCompactFill = function (list, a, ids) {
   if (ids.includes("fullContextRow")) compactFill(list, a);
   for (const f of a.own || []) if (f.setting && !f.setting.advanced) list.append(settingRow(a, f));
   ownFieldsFold(list, a);
-  if (a.fields.length) import("./agentwindow.js").then(() => agentWindowFill(list, a), () => {});
+  if (a.fields.length) agentWindowFill(list, a);
 };
 
 // drawCodexAsync: Codex's background compaction (#2490), Settings' row

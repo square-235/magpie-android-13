@@ -60,6 +60,15 @@ func WithRoute(ctx context.Context, route string) context.Context {
 	return context.WithValue(ctx, routeKey{}, route)
 }
 
+// WithNoImages is ctx for a body that says "image/" nowhere, as it is or
+// as image\/: the caller has looked, and it isn't looked through again for
+// the images it carries (redact.Images looks for the same).
+func WithNoImages(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noImagesKey{}, true)
+}
+
+type noImagesKey struct{}
+
 type forcedKey struct{}
 
 // WithForced is ctx for masking a request a gateway key holds to masking
@@ -91,13 +100,20 @@ func optionsCtx(ctx context.Context) redact.Options {
 		st.MaskingOff = false
 	}
 	st = Live(st)
+	if forced && !Wanted(st) {
+		st.Redact, st.RedactPersonal = true, true
+	}
+	return optionsOf(ctx, st)
+}
+
+// optionsOf is the masking st asks for, with the model's wait ending with
+// ctx, for the route ctx has.
+func optionsOf(ctx context.Context, st settings.Settings) redact.Options {
 	o := redact.Options{Secrets: st.Redact, Personal: st.RedactPersonal, Kinds: st.RedactKinds, Words: st.RedactWords, WordsAnyCase: st.RedactWordsAnyCase, WordsWhole: st.RedactWordsWhole, Rules: st.RedactRules,
 		Actions: st.RedactActions, Allow: st.RedactAllow, Shape: st.RedactShape}
 	o.Route, _ = ctx.Value(routeKey{}).(string)
-	if forced && !Wanted(st) {
-		o.Secrets, o.Personal = true, true
-		st.Redact, st.RedactPersonal = true, true
-	}
+	o.Unread = new(atomic.Bool)
+	ctx = pii.TellUnread(ctx, o.Unread)
 	var gens []string
 	if (st.Redact || st.RedactPersonal) && ModelWanted(st) {
 		// until the model is on disk the rules mask alone, and nothing is
@@ -313,6 +329,9 @@ func model(ctx context.Context, m pii.Model, min float64, strict bool) redact.Mo
 		call, cancel := context.WithTimeout(call, wait)
 		defer cancel()
 		got, err := find(call, m, texts)
+		if err != nil {
+			pii.SayUnread(ctx)
+		}
 		var p *pii.Partial
 		switch {
 		case errors.As(err, &p):
@@ -347,6 +366,12 @@ func model(ctx context.Context, m pii.Model, min float64, strict bool) redact.Mo
 // alone. Unlike the local model, being behind does not shorten its wait
 // or let a partial answer through.
 func ruleModel(ctx context.Context, m pii.Model) redact.Model {
+	return wholeModel(ctx, m, "the rule pack", m.MinScore)
+}
+
+// wholeModel is m, called name in what it panics with, asked for all of
+// the texts or nothing: see ruleModel.
+func wholeModel(ctx context.Context, m pii.Model, name string, min func() float64) redact.Model {
 	return func(texts []string) [][]redact.Found {
 		wait := strictWait
 		call, cancel := context.WithTimeout(pii.Full(ctx), wait)
@@ -355,14 +380,14 @@ func ruleModel(ctx context.Context, m pii.Model) redact.Model {
 		if err != nil {
 			var p *pii.Partial
 			if errors.As(err, &p) {
-				panic(fmt.Errorf("the rule pack didn't finish reading %d of %d texts in %s: %w", p.Missing, p.Of, wait, p.Err))
+				panic(fmt.Errorf("%s didn't finish reading %d of %d texts in %s: %w", name, p.Missing, p.Of, wait, p.Err))
 			}
 			panic(err)
 		}
 		if len(got) != len(texts) {
-			panic(fmt.Errorf("the rule pack returned %d results for %d texts", len(got), len(texts)))
+			panic(fmt.Errorf("%s returned %d results for %d texts", name, len(got), len(texts)))
 		}
-		return modelFound(got, m.MinScore())
+		return modelFound(got, min())
 	}
 }
 
@@ -496,7 +521,9 @@ func (Masker) JSONHitsContext(ctx context.Context, body []byte) ([]byte, []gwmw.
 		return body, nil
 	}
 	var hits []gwmw.Hit
-	body = images(body, o, settings.Shared(), &hits)
+	if ctx.Value(noImagesKey{}) == nil {
+		body = images(body, o, settings.Shared(), &hits)
+	}
 	o.Seen = told(&hits)
 	out, _ := redact.MaskJSON(body, o)
 	return out, hits
